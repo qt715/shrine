@@ -242,17 +242,10 @@ pub async fn attach_replay(app: &AppState, user_id: i32, token: i64, frames: Vec
 
 pub async fn download_replay(State(app): State<AppState>, _user: BearerUser, Path(score_id): Path<i64>) -> Response {
     let Ok(Some(score)) = scores::by_id(&app.db, score_id).await else { return error(StatusCode::NOT_FOUND, "Score not found.") };
-    let Ok(data) = tokio::fs::read(scores::replay_path(&app, score_id)).await else {
-        return error(StatusCode::NOT_FOUND, "Replay not found.");
-    };
-    // stable uploads are bare frame streams; wrap them into a full .osr.
-    let osr = if score.client == scores::STABLE {
-        match replay::build_osr(&score, &data) {
-            Ok(osr) => osr,
-            Err(e) => return internal(e),
-        }
-    } else {
-        data
+    let osr = match scores::replay_bytes(&app, &score).await {
+        Ok(Some(data)) => data,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "Replay not found."),
+        Err(e) => return internal(e),
     };
     (
         [

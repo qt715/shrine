@@ -175,6 +175,20 @@ pub fn replay_path(app: &AppState, score_id: i64) -> std::path::PathBuf {
     app.config.data_path(format!("replays/{score_id}.osr"))
 }
 
+/// Complete replay file, shared by the public website and the authenticated API.
+/// Stable stores compressed frames; lazer stores a complete `.osr`.
+pub async fn replay_bytes(app: &AppState, score: &ScoreRow) -> Result<Option<Vec<u8>>> {
+    if !score.has_replay {
+        return Ok(None);
+    }
+    let data = match tokio::fs::read(replay_path(app, score.id)).await {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if score.client == STABLE { Ok(Some(crate::replay::build_osr(score, &data)?)) } else { Ok(Some(data)) }
+}
+
 /// Stores a score, its pp and replay, and updates statistics.
 pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option<&[u8]>) -> Result<Submitted> {
     let mode = new.mode;
