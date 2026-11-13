@@ -211,8 +211,15 @@ async fn write_replay(app: &AppState, score_id: i64, frames: &[Frame]) -> Result
     if !score.passed {
         return Ok(());
     }
-    let compressed = replay::compress_frames(frames)?;
-    tokio::fs::write(scores::replay_path(app, score_id), replay::build_osr(&score, &compressed)).await?;
+    let offset = match app.beatmaps.by_id(score.beatmap_id).await? {
+        Some(map) => match app.beatmaps.osu_file(&map).await {
+            Ok(path) => replay::lazer_frame_offset(&path).await,
+            Err(_) => 0.0,
+        },
+        None => 0.0,
+    };
+    let compressed = replay::compress_frames(frames, offset)?;
+    tokio::fs::write(scores::replay_path(app, score_id), replay::build_osr(&score, &compressed)?).await?;
     sqlx::query("UPDATE scores SET has_replay = 1 WHERE id = ?").bind(score_id).execute(&app.db).await?;
     Ok(())
 }
@@ -239,7 +246,14 @@ pub async fn download_replay(State(app): State<AppState>, _user: BearerUser, Pat
         return error(StatusCode::NOT_FOUND, "Replay not found.");
     };
     // stable uploads are bare frame streams; wrap them into a full .osr.
-    let osr = if score.client == scores::STABLE { replay::build_osr(&score, &data) } else { data };
+    let osr = if score.client == scores::STABLE {
+        match replay::build_osr(&score, &data) {
+            Ok(osr) => osr,
+            Err(e) => return internal(e),
+        }
+    } else {
+        data
+    };
     (
         [
             (header::CONTENT_TYPE, "application/x-osu-replay"),
