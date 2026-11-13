@@ -3,7 +3,7 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -23,7 +23,16 @@ fn internal(e: anyhow::Error) -> Response {
 
 async fn user_json(app: &AppState, user: &users::User, mode: Option<u8>) -> anyhow::Result<Value> {
     let stats = scoring::load_stats(&app.db, user.id).await?;
-    Ok(j::user(app, user, &stats, mode.unwrap_or(0)))
+    let mut value = j::user(app, user, &stats, mode.unwrap_or(0));
+    value["pm_friends_only"] = json!(
+        sqlx::query_scalar::<_, bool>("SELECT pm_friends_only FROM lazer_options WHERE user_id=?")
+            .bind(user.id)
+            .fetch_optional(&app.db)
+            .await?
+            .unwrap_or(false)
+    );
+    super::content::profile_counts(app, user.id, mode.unwrap_or(0), &mut value).await?;
+    Ok(value)
 }
 
 pub async fn me(State(app): State<AppState>, user: BearerUser) -> Response {
@@ -244,28 +253,71 @@ async fn set_response(app: &AppState, id: i64) -> Response {
     }
 }
 
-pub async fn search(State(app): State<AppState>, _user: BearerUser, Query(q): Query<Vec<(String, String)>>) -> Response {
+pub async fn search(State(app): State<AppState>, user: BearerUser, Query(q): Query<Vec<(String, String)>>) -> Response {
     let get = |k: &str| q.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
-    let status = match get("s").unwrap_or("leaderboard") {
-        "ranked" => Some(1),
-        "qualified" => Some(3),
-        "loved" => Some(4),
-        "pending" => Some(0),
-        "wip" => Some(-1),
-        "graveyard" => Some(-2),
-        // "leaderboard"/"any"/"favourites"/"mine": no status filter at the mirror.
-        _ => None,
-    };
-    let mode = get("m").and_then(|m| m.parse().ok());
-    let offset: i64 = get("cursor[offset]").and_then(|o| o.parse().ok()).unwrap_or(0);
+    let offset: i64 = get("cursor[offset]").and_then(|o| o.parse().ok()).unwrap_or(0).max(0);
     const PAGE: i64 = 50;
-    match app.beatmaps.search(get("q").unwrap_or(""), status, mode, offset, PAGE).await {
+    if get("s") == Some("favourites") {
+        return super::content::favourite_search(&app, user.id, get("q").unwrap_or(""), offset, 50).await;
+    }
+    match app.beatmaps.search_lazer(&q, offset, PAGE).await {
         Ok(mut sets) => {
+            let consumed = sets.len() as i64;
+            let personal = sqlx::query_as::<_, (i64, String)>(
+                "SELECT DISTINCT b.set_id,s.grade FROM scores s JOIN beatmaps b ON b.id=s.beatmap_id WHERE s.user_id=?",
+            )
+            .bind(user.id)
+            .fetch_all(&app.db)
+            .await
+            .unwrap_or_default();
+            let favourites = sqlx::query_scalar::<_, i64>("SELECT set_id FROM lazer_favourites WHERE user_id=?")
+                .bind(user.id)
+                .fetch_all(&app.db)
+                .await
+                .unwrap_or_default();
+            sets.retain(|set| {
+                let id = set["id"].as_i64().unwrap_or(0);
+                let played = personal.iter().any(|(set, _)| *set == id);
+                if get("s") == Some("favourites") && !favourites.contains(&id) {
+                    return false;
+                }
+                if get("s") == Some("mine") {
+                    return false;
+                }
+                if get("s").unwrap_or("leaderboard") == "leaderboard" && !matches!(set["ranked"].as_i64(), Some(1..=4)) {
+                    return false;
+                }
+                if get("nsfw") == Some("false") && set["nsfw"].as_bool() == Some(true) {
+                    return false;
+                }
+                if (get("played") == Some("played") && !played) || (get("played") == Some("unplayed") && played) {
+                    return false;
+                }
+                if let Some(ranks) = get("r")
+                    && !personal.iter().any(|(set, grade)| *set == id && ranks.split('.').any(|r| r == grade))
+                {
+                    return false;
+                }
+                if let Some(extra) = get("e")
+                    && extra.split('.').any(|e| matches!(e, "video" | "storyboard") && set[e].as_bool() != Some(true))
+                {
+                    return false;
+                }
+                for (param, field) in [("g", "genre"), ("l", "language")] {
+                    if let Some(value) = get(param).and_then(|v| v.parse::<i64>().ok())
+                        && value > 0
+                        && set[field]["id"].as_i64() != Some(value)
+                    {
+                        return false;
+                    }
+                }
+                true
+            });
             for set in &mut sets {
                 j::normalise_set(set);
             }
-            let cursor = if sets.len() as i64 == PAGE { json!({"offset": offset + PAGE}) } else { Value::Null };
-            Json(json!({"beatmapsets": sets, "total": offset + sets.len() as i64, "cursor": cursor})).into_response()
+            let cursor = if consumed == PAGE { json!({"offset": offset + PAGE}) } else { Value::Null };
+            Json(json!({"beatmapsets": sets, "total": offset + consumed, "cursor": cursor})).into_response()
         }
         Err(e) => {
             tracing::warn!("lazer search failed: {e:#}");
@@ -280,9 +332,9 @@ pub struct DownloadQuery {
     no_video: Option<String>,
 }
 
-pub async fn download(State(app): State<AppState>, _user: BearerUser, Path(id): Path<i64>, Query(q): Query<DownloadQuery>) -> Redirect {
+pub async fn download(State(app): State<AppState>, _user: BearerUser, Path(id): Path<i64>, Query(q): Query<DownloadQuery>) -> Response {
     let no_video = q.no_video.is_some_and(|v| v == "1" || v == "true");
-    Redirect::to(&app.beatmaps.download_url(id, no_video))
+    app.beatmaps.download(id, no_video, &app.config.beatmaps.fallback_mirrors).await
 }
 
 #[derive(Deserialize)]
@@ -333,14 +385,6 @@ pub async fn rankings(
     }
     let cursor = if ranking.len() == 50 { json!({"page": page + 1}) } else { Value::Null };
     Json(json!({"ranking": ranking, "cursor": cursor, "total": ranking.len()})).into_response()
-}
-
-pub async fn seasonal_backgrounds() -> Json<Value> {
-    Json(json!({"ends_at": "2000-01-01T00:00:00Z", "backgrounds": []}))
-}
-
-pub async fn favourites() -> Json<Value> {
-    Json(json!({"beatmapset_ids": []}))
 }
 
 pub async fn empty_list() -> Json<Value> {

@@ -7,7 +7,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -459,7 +459,7 @@ async fn direct_search_set(State(app): State<AppState>, Query(q): Params) -> Res
 async fn download_set(State(app): State<AppState>, Path(id): Path<String>) -> Response {
     let no_video = id.ends_with('n');
     let Ok(set_id) = id.trim_end_matches('n').parse::<i64>() else { return StatusCode::BAD_REQUEST.into_response() };
-    Redirect::to(&app.beatmaps.download_url(set_id, no_video)).into_response()
+    app.beatmaps.download(set_id, no_video, &app.config.beatmaps.fallback_mirrors).await
 }
 
 async fn get_osu_file(State(app): State<AppState>, Path(filename): Path<String>) -> Response {

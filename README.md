@@ -18,7 +18,7 @@ Both clients share accounts, friends, chat, presence and pp. A stable player see
 | Replays | ✅ (upload + download) | ✅ (recorded from the spectator hub, served as `.osr`) |
 | Spectating | ✅ | ✅ (lazer → lazer) |
 | Multiplayer | ✅ | ❌ (the hub connects and refuses rooms with a message) |
-| Beatmap search / download | ✅ osu!direct via mirror | ✅ beatmap listing via mirror |
+| Beatmap search / download | ✅ osu!direct via mirror | ✅ mirror listing; streamed archives with ordered fallback mirrors |
 | In-game registration | ✅ | ✅ |
 | Avatars | ✅ (`data/avatars/<id>.png`) | Guest avatar only (see below) |
 
@@ -106,6 +106,9 @@ Known lazer limitations:
 - **Beatmap metadata cache:** lazer reads ranked status for local maps from `assets.ppy.sh/online.db` first, which the launcher does not redirect. Shrine's `beatmaps/lookup` covers maps missing from that cache.
 - **Multiplayer:** lazer multiplayer rooms are not implemented. Use stable for multiplayer.
 - **Cross-client spectating:** stable and lazer use different replay frame formats, so spectating works stable↔stable and lazer↔lazer only.
+
+Non-room lazer endpoints and upstream restrictions are documented in [the endpoint inventory](docs/lazer-endpoints.md).
+`[beatmaps].fallback_mirrors` lists archive mirrors after `mirror` (defaults: nerinyan, osu.direct).
 
 ## Commands
 
