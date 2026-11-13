@@ -96,7 +96,8 @@ pub fn date(ts: i64) -> String {
 pub fn flag(country: &str) -> Markup {
     let code = country.to_ascii_uppercase();
     if code.len() != 2 || code == "XX" || !code.bytes().all(|b| b.is_ascii_uppercase()) {
-        return html! { span.flag title="Unknown" { "🏳" } };
+        // No emoji: the white flag is missing from many fonts and renders as a box.
+        return html! { span.flag.flag-unknown title="Unknown country" { "?" } };
     }
     let emoji: String = code.chars().map(|c| char::from_u32(0x1F1E6 + (c as u32 - 'A' as u32)).unwrap_or(c)).collect();
     html! { span.flag title=(code) { (emoji) } }
