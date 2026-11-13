@@ -127,7 +127,7 @@ Non-room lazer endpoints and upstream restrictions are documented in [the endpoi
 | Log in, register, account settings (avatar, username, password, email, country, about me, sessions) | `/login`, `/register`, `/account` |
 | Admin: server stats, roles, restrictions, silences, renames, password resets, score wipes, audit log | `/admin` |
 
-Website sessions are cookies (`HttpOnly`, `SameSite=Lax`, `Secure` on HTTPS) and every form carries a per-session CSRF token. Logins are throttled per username and per client address. There is no email delivery, so a forgotten password is reset by an admin, who gets a one-time temporary password to pass on.
+Website sessions are cookies (`HttpOnly`, `SameSite=Lax`, `Secure` on HTTPS). Every form carries an anti-CSRF token: the session's token once logged in, and a double-submit cookie token on the login and registration forms, so another site can't log a visitor into an account of its choosing. Logins are throttled per username and per client address. There is no email delivery, so a forgotten password is reset by an admin, who gets a one-time temporary password to pass on.
 
 Restricted players disappear from public pages; admins still see them. Restricting someone ends their website sessions and lazer tokens at once; stable is turned away at its next poll. stable multiplayer matches aren't stored, so only lazer rooms have history pages.
 
