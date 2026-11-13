@@ -386,7 +386,3 @@ pub async fn rankings(
     let cursor = if ranking.len() == 50 { json!({"page": page + 1}) } else { Value::Null };
     Json(json!({"ranking": ranking, "cursor": cursor, "total": ranking.len()})).into_response()
 }
-
-pub async fn empty_list() -> Json<Value> {
-    Json(json!([]))
-}
