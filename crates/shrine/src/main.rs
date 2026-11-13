@@ -137,7 +137,8 @@ async fn serve(config: Config) -> Result<()> {
             let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
             tracing::info!("HTTP listening on {addr}");
             let router = router(false);
-            tasks.spawn(async move { axum::serve(listener, router).await.map_err(anyhow::Error::from) });
+            let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+            tasks.spawn(async move { axum::serve(listener, service).await.map_err(anyhow::Error::from) });
         }
     }
     if let Some(https) = &app.config.https {
@@ -153,7 +154,8 @@ async fn serve(config: Config) -> Result<()> {
             tracing::info!("HTTPS listening on {addr}");
             let server = axum_server::tls_rustls::from_tcp_rustls(listener, tls.clone())?;
             let router = router(true);
-            tasks.spawn(async move { server.serve(router.into_make_service()).await.map_err(anyhow::Error::from) });
+            let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+            tasks.spawn(async move { server.serve(service).await.map_err(anyhow::Error::from) });
         }
     }
     tracing::info!("{} is up for domain {}", app.config.server.name, app.config.domain);
