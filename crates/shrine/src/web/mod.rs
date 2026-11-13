@@ -3,13 +3,14 @@
 
 pub mod form;
 mod register;
+pub mod site;
 mod stable;
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{StatusCode, header};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use tower::ServiceExt;
 
@@ -29,18 +30,17 @@ pub fn base_url(config: &Config) -> String {
 
 /// `tls` tells handlers which scheme this listener serves.
 pub fn router(app: AppState, tls: bool) -> Router {
-    let bancho = Router::new().route("/", post(crate::bancho::handle).get(index)).with_state(app.clone());
+    let bancho = Router::new().route("/", post(crate::bancho::handle).get(site::home::index)).with_state(app.clone());
     let avatars = Router::new().route("/{id}", get(avatar)).route("/", get(|| async { StatusCode::NOT_FOUND })).with_state(app.clone());
     let assets = Router::new().fallback(beatmap_asset).with_state(app.clone());
     let web = Router::new()
-        .route("/", get(index).post(stable_bancho_fallback))
+        .route("/", get(site::home::index).post(stable_bancho_fallback))
         .route("/users", post(register::register))
         .route("/a/{id}", get(avatar))
-        .route("/u/{id}", get(user_redirect))
-        .route("/b/{id}", get(beatmap_redirect))
-        .route("/beatmaps/{id}", get(beatmap_redirect))
+        .merge(site::router())
         .merge(stable::router())
         .merge(crate::lazer::router())
+        .fallback(|| async { site::SiteError::NotFound })
         .with_state(app.clone());
 
     let domain = app.config.domain.clone();
@@ -86,27 +86,6 @@ async fn stable_bancho_fallback(state: State<AppState>, headers: axum::http::Hea
         return crate::bancho::handle(state, headers, body).await;
     }
     StatusCode::METHOD_NOT_ALLOWED.into_response()
-}
-
-async fn index(State(app): State<AppState>) -> Html<String> {
-    let name = &app.config.server.name;
-    let online = app.online.users().len();
-    Html(format!(
-        "<!doctype html><title>{name}</title><h1>{name}</h1><p>A private osu! server. {online} user(s) online.</p>\
-         <p>stable: launch <code>osu!.exe -devserver {}</code>. lazer: use the Shrine launcher.</p>",
-        app.config.domain
-    ))
-}
-
-async fn user_redirect(Path(id): Path<String>) -> Redirect {
-    Redirect::to(&format!("/api/v2/users/{id}"))
-}
-
-async fn beatmap_redirect(State(app): State<AppState>, Path(id): Path<i64>) -> Response {
-    match app.beatmaps.by_id(id).await {
-        Ok(Some(map)) => Redirect::to(&format!("https://osu.ppy.sh/beatmapsets/{}#osu/{}", map.set_id, map.id)).into_response(),
-        _ => StatusCode::NOT_FOUND.into_response(),
-    }
 }
 
 async fn avatar(State(app): State<AppState>, Path(id): Path<String>) -> Response {
