@@ -8,8 +8,8 @@ pub mod chat;
 mod content;
 mod json;
 pub mod presence;
-pub mod scores;
 pub mod rooms;
+pub mod scores;
 pub mod session;
 
 use std::sync::atomic::AtomicI64;

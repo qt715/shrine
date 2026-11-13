@@ -20,7 +20,7 @@ Both clients share accounts, friends, chat, presence and pp. A stable player see
 | Multiplayer | ✅ | ✅ (rooms, teams, playlists, quick play and ranked play) |
 | Beatmap search / download | ✅ osu!direct via mirror | ✅ mirror listing; streamed archives with ordered fallback mirrors |
 | In-game registration | ✅ | ✅ |
-| Avatars | ✅ (`data/avatars/<id>.png`) | Guest avatar only (see below) |
+| Avatars | ✅ (`data/avatars/<id>.png`) | ✅ (served from Shrine; the launcher trusts the server's host) |
 
 Leaderboards are kept per client, because stable's classic score and lazer's standardised score can't be compared. pp and statistics are shared: the best pp play on each map counts, whichever client set it.
 
@@ -96,14 +96,14 @@ lazer-server --ca-cert /path/to/shrine/data/certs/ca.crt https://osu.shrine.loca
 lazer-server --ca-cert …/ca.crt https://osu.shrine.localhost -- ~/Downloads/map.osz
 ```
 
-The launcher starts the stock, unmodified lazer with a CoreCLR startup profiler attached. The profiler replaces the IL of one method, `OsuGameBase.CreateEndpoints`. Every lazer update keeps working as long as that method's contract does; the launcher refuses to start if the contract changes. `--ca-cert` builds a private CA bundle and points only the child's `SSL_CERT_FILE` at it, so nothing is installed system-wide.
+The launcher starts the stock, unmodified lazer with a CoreCLR startup profiler attached. The profiler rewrites the IL of `OsuGameBase.CreateEndpoints` and a few session-local hooks (trusted image hosts, a separate saved login per server, disabled update checks and official metadata cache); the launcher's README lists them. It refuses to start if a patched method's contract changes. `--ca-cert` builds a private CA bundle and points only the child's `SSL_CERT_FILE` at it, so nothing is installed system-wide. Shrine has no beatmap submission service, so set `beatmap_submission = false` in the launcher profile (or pass `--no-beatmap-submission`) to hide the editor's upload entry.
 
 Why not `LD_PRELOAD`? lazer's endpoints live in managed .NET code that CoreCLR JIT-compiles. An `LD_PRELOAD` library could only reach it by hooking CoreCLR internals at unstable native offsets. The profiler API is CoreCLR's supported, environment-variable-activated injection point, the same idea done properly. It also works on Windows, which `LD_PRELOAD` can't. Startup hooks are disabled in lazer's runtimeconfig, so that route is closed. See the launcher's README for details.
 
-Known lazer limitations:
+lazer notes:
 
-- **Avatars:** lazer only loads images from `*.ppy.sh` (`TrustedDomainOnlineStore`). Lazer users therefore get osu!'s guest avatar instead of a Shrine-hosted one.
-- **Beatmap metadata cache:** lazer reads ranked status for local maps from `assets.ppy.sh/online.db` first, which the launcher does not redirect. Shrine's `beatmaps/lookup` covers maps missing from that cache.
+- **Avatars:** stock lazer only loads images from `*.ppy.sh`; the launcher additionally trusts the configured server's own host, so Shrine avatars show in lazer.
+- **Beatmap metadata cache:** the launcher disables lazer's official `online.db` cache for the session, so local maps get their ranked status from Shrine's `beatmaps/lookup`.
 - **Matchmaking:** quick play requires two players by default (`quick_play_players`, configurable down to one); ranked play requires exactly two. Pools are generated from ranked mirror maps for each ruleset and configured star band. `[matchmaking]` defaults work without configuration; `star_bands`, `pool_maps`, `quick_play_rounds` and `stage_seconds` customise pool selection and pacing. Duels are unrated.
 - **Cross-client spectating:** stable and lazer use different replay frame formats, so spectating works stable↔stable and lazer↔lazer only.
 

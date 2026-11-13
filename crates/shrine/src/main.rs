@@ -127,6 +127,7 @@ async fn serve(config: Config) -> Result<()> {
             tracing::debug_span!("http", method = %req.method(), host, path = %req.uri().path())
         }))
     };
+    signalr::multiplayer::close_orphaned_rooms(&app).await?;
     tokio::spawn(bancho::reap_idle_sessions(app.clone()));
     tokio::spawn(lazer::session::reap(app.clone()));
 
