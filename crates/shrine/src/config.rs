@@ -131,6 +131,8 @@ pub struct BeatmapConfig {
     /// Mirror exposing osu!api v2 shaped `/api/v2/{b,s,md5}/..`, `/osu/{id}`,
     /// `/d/{set}` and `/api/v2/search` (catboy.best / Mino compatible).
     pub mirror: String,
+    /// Archive mirrors tried after the primary mirror, in order.
+    pub fallback_mirrors: Vec<String>,
     /// Award pp for loved maps (osu! itself does not).
     pub pp_for_loved: bool,
     /// Re-fetch metadata of maps that can still change status after this many seconds.
@@ -139,7 +141,12 @@ pub struct BeatmapConfig {
 
 impl Default for BeatmapConfig {
     fn default() -> Self {
-        Self { mirror: "https://catboy.best".into(), pp_for_loved: false, unranked_refresh_secs: 24 * 3600 }
+        Self {
+            mirror: "https://catboy.best".into(),
+            fallback_mirrors: vec!["https://api.nerinyan.moe".into(), "https://osu.direct".into()],
+            pp_for_loved: false,
+            unranked_refresh_secs: 24 * 3600,
+        }
     }
 }
 

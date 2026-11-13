@@ -320,8 +320,84 @@ impl Beatmaps {
         Ok(json.as_array().cloned().unwrap_or_default())
     }
 
-    pub fn download_url(&self, set_id: i64, no_video: bool) -> String {
-        format!("{}/d/{set_id}{}", self.mirror, if no_video { "n" } else { "" })
+    pub async fn search_lazer(&self, params: &[(String, String)], offset: i64, limit: i64) -> Result<Vec<Value>> {
+        let mut url = reqwest::Url::parse(&format!("{}/api/v2/search", self.mirror))?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("offset", &offset.max(0).to_string()).append_pair("limit", &limit.to_string());
+            if !params.iter().any(|(key, _)| key == "s") {
+                query.append_pair("status", "1,2,3,4");
+            }
+            for (key, value) in params {
+                match key.as_str() {
+                    "q" | "sort" | "nsfw" | "played" | "r" | "c" | "e" => {
+                        query.append_pair(key, value);
+                    }
+                    "g" => {
+                        query.append_pair("genre", value);
+                    }
+                    "l" => {
+                        query.append_pair("language", value);
+                    }
+                    "m" if value != "-1" => {
+                        query.append_pair("mode", value);
+                    }
+                    "s" => {
+                        let status = match value.as_str() {
+                            "leaderboard" => Some("1,2,3,4"),
+                            "ranked" => Some("1"),
+                            "approved" => Some("2"),
+                            "qualified" => Some("3"),
+                            "loved" => Some("4"),
+                            "pending" => Some("-1,0"),
+                            "wip" => Some("-1"),
+                            "graveyard" => Some("-2"),
+                            _ => None,
+                        };
+                        if let Some(status) = status {
+                            query.append_pair("status", status);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let response: Value = self.http.get(url).send().await?.error_for_status()?.json().await?;
+        response.as_array().cloned().ok_or_else(|| anyhow::anyhow!("Mirror returned a non-array search response"))
+    }
+
+    /// Stream archives through Shrine, avoiding client trusted-domain restrictions.
+    pub async fn download(&self, set_id: i64, no_video: bool, fallbacks: &[String]) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        for mirror in std::iter::once(&self.mirror).chain(fallbacks) {
+            let base = mirror.trim_end_matches('/');
+            let url = if base.contains("nerinyan") {
+                format!("{base}/d/{set_id}?noVideo={}", u8::from(no_video))
+            } else {
+                format!("{base}/d/{set_id}{}", if no_video { "n" } else { "" })
+            };
+            match self.http.get(&url).timeout(Duration::from_secs(300)).send().await {
+                Ok(response)
+                    if response.status().is_success()
+                        && !response
+                            .headers()
+                            .get(reqwest::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| v.contains("text/html") || v.contains("application/json")) =>
+                {
+                    let mut builder = axum::http::Response::builder()
+                        .header("content-type", "application/octet-stream")
+                        .header("content-disposition", format!("attachment; filename=\"{set_id}.osz\""));
+                    if let Some(length) = response.content_length() {
+                        builder = builder.header("content-length", length);
+                    }
+                    return builder.body(axum::body::Body::from_stream(response.bytes_stream())).unwrap();
+                }
+                Ok(response) => tracing::warn!(%url, status=%response.status(), "Archive mirror rejected download"),
+                Err(e) => tracing::warn!(%url, error=%e, "Archive mirror failed"),
+            }
+        }
+        (axum::http::StatusCode::BAD_GATEWAY, "No archive mirror is currently available.").into_response()
     }
 }
 

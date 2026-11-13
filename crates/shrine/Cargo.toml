@@ -26,6 +26,7 @@ rosu-mods = "0.4"
 rosu-pp = "4.0.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha1 = "0.11"
 shrine-bancho = { version = "0.1.0", path = "../shrine-bancho" }
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 thiserror = "2.0.21"

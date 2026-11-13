@@ -18,7 +18,7 @@ Both clients share accounts, friends, chat, presence and pp. A stable player see
 | Replays | ✅ (upload + download) | ✅ (recorded from the spectator hub, served as `.osr`) |
 | Spectating | ✅ | ✅ (lazer → lazer) |
 | Multiplayer | ✅ | ✅ (rooms, teams, playlists, quick play and ranked play) |
-| Beatmap search / download | ✅ osu!direct via mirror | ✅ beatmap listing via mirror |
+| Beatmap search / download | ✅ osu!direct via mirror | ✅ mirror listing; streamed archives with ordered fallback mirrors |
 | In-game registration | ✅ | ✅ |
 | Avatars | ✅ (`data/avatars/<id>.png`) | Guest avatar only (see below) |
 
@@ -75,7 +75,7 @@ sudo setcap cap_net_bind_service=+ep target/release/shrine
 ### Trusting the CA
 
 - **stable on Windows:** `certutil -user -addstore Root data\certs\ca.crt`
-- **stable under Wine:** Wine's crypt32 reads the host's trust store, so the CA must go into the system store, e.g. `sudo trust anchor --store data/certs/ca.crt` on Arch.
+- **stable under Wine:** `shrine ca-reg shrine-ca.reg`, then `WINEPREFIX=… wine regedit shrine-ca.reg`. This trusts the CA inside that prefix only; the host's system store stays untouched. (osu-winello: `osu-wine --wine regedit shrine-ca.reg`.)
 - **lazer on Linux:** the launcher handles it with no system change (below).
 
 ### osu!stable
@@ -106,6 +106,9 @@ Known lazer limitations:
 - **Beatmap metadata cache:** lazer reads ranked status for local maps from `assets.ppy.sh/online.db` first, which the launcher does not redirect. Shrine's `beatmaps/lookup` covers maps missing from that cache.
 - **Matchmaking:** quick play requires two players by default (`quick_play_players`, configurable down to one); ranked play requires exactly two. Pools are generated from ranked mirror maps for each ruleset and configured star band. `[matchmaking]` defaults work without configuration; `star_bands`, `pool_maps`, `quick_play_rounds` and `stage_seconds` customise pool selection and pacing. Duels are unrated.
 - **Cross-client spectating:** stable and lazer use different replay frame formats, so spectating works stable↔stable and lazer↔lazer only.
+
+Non-room lazer endpoints and upstream restrictions are documented in [the endpoint inventory](docs/lazer-endpoints.md).
+`[beatmaps].fallback_mirrors` lists archive mirrors after `mirror` (defaults: nerinyan, osu.direct).
 
 ## Commands
 

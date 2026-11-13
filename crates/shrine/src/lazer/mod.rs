@@ -5,6 +5,7 @@
 mod api;
 pub mod auth;
 pub mod chat;
+mod content;
 mod json;
 pub mod presence;
 pub mod scores;
@@ -37,20 +38,17 @@ pub struct LazerState {
 pub fn router() -> Router<AppState> {
     use api::*;
     Router::new()
+        .merge(content::router())
         .route("/oauth/token", post(auth::token))
         .route("/api/v2/me", get(me))
         .route("/api/v2/me/{mode}", get(me_mode))
-        .route("/api/v2/me/beatmapset-favourites", get(favourites))
         .route("/api/v2/users", get(lookup_users))
         .route("/api/v2/users/lookup", get(lookup_users))
         .route("/api/v2/users/{id}", get(get_user))
         .route("/api/v2/users/{id}/{mode}", get(get_user_mode))
         .route("/api/v2/users/{id}/scores/{kind}", get(scores::user_scores))
-        .route("/api/v2/users/{id}/beatmapsets/{kind}", get(empty_list))
         .route("/api/v2/friends", get(friends).post(add_friend))
         .route("/api/v2/friends/{id}", axum::routing::delete(remove_friend))
-        .route("/api/v2/blocks", get(empty_list))
-        .route("/api/v2/seasonal-backgrounds", get(seasonal_backgrounds))
         .route("/api/v2/beatmaps/lookup", get(beatmap_lookup))
         .route("/api/v2/beatmaps/{id}", get(beatmap))
         .route("/api/v2/beatmaps/{id}/scores", get(scores::leaderboard))

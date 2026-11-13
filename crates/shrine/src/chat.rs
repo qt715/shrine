@@ -65,6 +65,31 @@ pub async fn send_private(app: &AppState, sender: &Arc<Session>, target: users::
         }
         return Ok(Some(id));
     }
+    let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM lazer_blocks WHERE user_id=? AND target_id=?)")
+        .bind(target_id)
+        .bind(sender.id())
+        .fetch_one(&app.db)
+        .await?;
+    if blocked {
+        sender.enqueue(&packets::user_dm_blocked(&target.username));
+        return Ok(None);
+    }
+    let friends_only: bool = sqlx::query_scalar("SELECT pm_friends_only FROM lazer_options WHERE user_id=?")
+        .bind(target_id)
+        .fetch_optional(&app.db)
+        .await?
+        .unwrap_or(false);
+    if friends_only && !sender.identity.is_staff {
+        let friend: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM friends WHERE user_id=? AND friend_id=?)")
+            .bind(target_id)
+            .bind(sender.id())
+            .fetch_one(&app.db)
+            .await?;
+        if !friend {
+            sender.enqueue(&packets::user_dm_blocked(&target.username));
+            return Ok(None);
+        }
+    }
 
     let stable = app.online.stable(target_id);
     let lazer = app.online.lazer(target_id);

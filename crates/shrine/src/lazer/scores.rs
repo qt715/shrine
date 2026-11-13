@@ -211,8 +211,15 @@ async fn write_replay(app: &AppState, score_id: i64, frames: &[Frame]) -> Result
     if !score.passed {
         return Ok(());
     }
-    let compressed = replay::compress_frames(frames)?;
-    tokio::fs::write(scores::replay_path(app, score_id), replay::build_osr(&score, &compressed)).await?;
+    let offset = match app.beatmaps.by_id(score.beatmap_id).await? {
+        Some(map) => match app.beatmaps.osu_file(&map).await {
+            Ok(path) => replay::lazer_frame_offset(&path).await,
+            Err(_) => 0.0,
+        },
+        None => 0.0,
+    };
+    let compressed = replay::compress_frames(frames, offset)?;
+    tokio::fs::write(scores::replay_path(app, score_id), replay::build_osr(&score, &compressed)?).await?;
     sqlx::query("UPDATE scores SET has_replay = 1 WHERE id = ?").bind(score_id).execute(&app.db).await?;
     Ok(())
 }
@@ -239,7 +246,14 @@ pub async fn download_replay(State(app): State<AppState>, _user: BearerUser, Pat
         return error(StatusCode::NOT_FOUND, "Replay not found.");
     };
     // stable uploads are bare frame streams; wrap them into a full .osr.
-    let osr = if score.client == scores::STABLE { replay::build_osr(&score, &data) } else { data };
+    let osr = if score.client == scores::STABLE {
+        match replay::build_osr(&score, &data) {
+            Ok(osr) => osr,
+            Err(e) => return internal(e),
+        }
+    } else {
+        data
+    };
     (
         [
             (header::CONTENT_TYPE, "application/x-osu-replay"),
@@ -257,6 +271,7 @@ pub struct UserScoresQuery {
     #[serde(default = "default_limit")]
     limit: i64,
     mode: Option<String>,
+    include_fails: Option<u8>,
 }
 
 fn default_limit() -> i64 {
@@ -271,13 +286,23 @@ pub async fn user_scores(
 ) -> Response {
     let mode = q.mode.as_deref().and_then(j::mode_from_name).unwrap_or(0);
     let limit = q.limit.clamp(1, 100);
-    let order = match kind.as_str() {
-        "best" => "s.pp DESC, s.score DESC",
-        "recent" => "s.id DESC",
-        // No pinning or first places yet.
-        _ => return Json(json!([])).into_response(),
+    let order = if kind == "recent" { "s.id DESC" } else { "s.pp DESC, s.score DESC, s.id DESC" };
+    let passed = match kind.as_str() {
+        "recent" if q.include_fails == Some(1) => "",
+        "recent" => "AND s.passed=1",
+        "best" => {
+            "AND s.passed=1 AND s.pp>0 AND s.unranked=0
+            AND NOT EXISTS(SELECT 1 FROM scores x WHERE x.user_id=s.user_id AND x.beatmap_id=s.beatmap_id
+            AND x.mode=s.mode AND x.passed=1 AND x.unranked=0 AND (x.pp>s.pp OR (x.pp=s.pp AND x.id>s.id)))"
+        }
+        "firsts" => {
+            "AND s.passed=1 AND s.unranked=0 AND s.client='lazer'
+            AND NOT EXISTS(SELECT 1 FROM scores x WHERE x.beatmap_id=s.beatmap_id AND x.mode=s.mode
+            AND x.client=s.client AND x.passed=1 AND x.unranked=0 AND (x.score>s.score OR (x.score=s.score AND x.id<s.id)))"
+        }
+        "pinned" => "AND EXISTS(SELECT 1 FROM lazer_pins p WHERE p.user_id=s.user_id AND p.score_id=s.id)",
+        _ => return error(StatusCode::BAD_REQUEST, "Unknown score type."),
     };
-    let passed = if kind == "best" { "AND s.passed = 1 AND s.pp > 0 AND s.unranked = 0" } else { "" };
     let sql = format!(
         "SELECT s.*, u.username, u.country FROM scores s JOIN users u ON u.id = s.user_id
          WHERE s.user_id = ? AND s.mode = ? {passed} ORDER BY {order} LIMIT ? OFFSET ?"
