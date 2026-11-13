@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use anyhow::Result;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use sha1::{Digest, Sha1};
 
@@ -33,10 +33,61 @@ impl SessionUser {
 
     /// Rejects a form whose anti-CSRF token does not match this session.
     pub fn check_csrf(&self, submitted: &str) -> Result<(), SiteError> {
-        let (a, b) = (self.csrf.as_bytes(), submitted.as_bytes());
-        // Constant-time comparison: the token is a secret.
-        let equal = a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0;
-        if equal { Ok(()) } else { Err(SiteError::BadRequest("Your form expired. Reload the page and try again.".into())) }
+        if same(&self.csrf, submitted) { Ok(()) } else { Err(expired()) }
+    }
+}
+
+fn expired() -> SiteError {
+    SiteError::BadRequest("Your form expired. Reload the page and try again.".into())
+}
+
+/// Constant-time comparison: tokens are secrets.
+fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+const FORM_COOKIE: &str = "shrine_form";
+
+/// Anti-CSRF token for forms posted before there is a session (login, register):
+/// a double-submit cookie. Without it another site could post its own
+/// credentials and log the visitor into the attacker's account.
+pub struct FormToken {
+    pub value: String,
+    set_cookie: Option<HeaderValue>,
+}
+
+impl FormToken {
+    /// Reuses the visitor's token cookie, or creates one.
+    pub fn issue(app: &AppState, headers: &HeaderMap) -> Self {
+        if let Some(value) = header_cookie(headers, FORM_COOKIE).filter(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Self { value, set_cookie: None };
+        }
+        let value = crate::crypto::random_token(16);
+        let set_cookie =
+            HeaderValue::from_str(&format!("{FORM_COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict{}", secure_attr(app))).ok();
+        Self { value, set_cookie }
+    }
+
+    pub fn field(&self) -> maud::Markup {
+        maud::html! { input type="hidden" name="form_token" value=(self.value); }
+    }
+
+    /// Attaches the token cookie (when newly created) to `response`.
+    pub fn apply(self, response: impl IntoResponse) -> Response {
+        let mut response = response.into_response();
+        if let Some(cookie) = self.set_cookie {
+            response.headers_mut().append(header::SET_COOKIE, cookie);
+        }
+        response
+    }
+
+    /// Rejects a pre-login form whose token doesn't match the visitor's cookie.
+    pub fn check(headers: &HeaderMap, submitted: &str) -> Result<(), SiteError> {
+        match header_cookie(headers, FORM_COOKIE) {
+            Some(cookie) if !submitted.is_empty() && same(&cookie, submitted) => Ok(()),
+            _ => Err(expired()),
+        }
     }
 }
 
@@ -87,7 +138,11 @@ impl FromRequestParts<AppState> for Admin {
 }
 
 fn cookie(parts: &Parts, name: &str) -> Option<String> {
-    parts.headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|pair| {
+    header_cookie(&parts.headers, name)
+}
+
+fn header_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|pair| {
         let (key, value) = pair.trim().split_once('=')?;
         (key == name).then(|| value.to_owned())
     })

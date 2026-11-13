@@ -12,6 +12,7 @@ use maud::{Markup, html};
 use parking_lot::Mutex;
 use serde::Deserialize;
 
+use super::session::FormToken;
 use super::{Auth, PageResult, SessionUser, SiteError, Viewer, fmt, layout, session};
 use crate::{country, crypto, online::now, state::AppState, users};
 
@@ -58,12 +59,13 @@ fn countries(selected: &str) -> Markup {
     }
 }
 
-fn login_body(next: &str, error: Option<&str>) -> Markup {
+fn login_body(next: &str, error: Option<&str>, token: &FormToken) -> Markup {
     html! { section.card.auth-card {
         p.muted { "WELCOME BACK" } h1 { "Log in to Shrine" }
         p { "Your website and osu! clients share one account." }
         @if let Some(error) = error { div.notice.error role="alert" { (error) } }
         form.stacked method="post" action="/login" {
+            (token.field())
             input type="hidden" name="next" value=(safe_next(next));
             (field("username", "Username", "text", ""))
             (field("password", "Password", "password", ""))
@@ -74,8 +76,10 @@ fn login_body(next: &str, error: Option<&str>) -> Markup {
     } }
 }
 
-async fn login_page(State(app): State<AppState>, viewer: Viewer, Query(q): Query<Notice>) -> PageResult {
-    Ok(layout(&app, &viewer, "Log in", login_body(q.next.as_deref().unwrap_or("/"), None)))
+async fn login_page(State(app): State<AppState>, viewer: Viewer, headers: HeaderMap, Query(q): Query<Notice>) -> Response {
+    let token = FormToken::issue(&app, &headers);
+    let page = layout(&app, &viewer, "Log in", login_body(q.next.as_deref().unwrap_or("/"), None, &token));
+    token.apply(page)
 }
 
 #[derive(Deserialize)]
@@ -84,6 +88,8 @@ struct Login {
     password: String,
     #[serde(default)]
     next: String,
+    #[serde(default)]
+    form_token: String,
 }
 
 // Separate name/IP buckets; a window starts at the first failure, never at each retry.
@@ -109,6 +115,7 @@ async fn login(
     headers: HeaderMap,
     Form(form): Form<Login>,
 ) -> Result<Response, SiteError> {
+    FormToken::check(&headers, &form.form_token)?;
     let mut keys = vec![format!("name:{}", users::safe_name(&form.username))];
     if let Some(axum::Extension(ConnectInfo(peer))) = peer {
         keys.push(format!("ip:{}", peer.ip()));
@@ -127,11 +134,9 @@ async fn login(
     } else {
         "Unable to log in. Check your username and password."
     };
-    Ok((
-        if blocked { axum::http::StatusCode::TOO_MANY_REQUESTS } else { axum::http::StatusCode::BAD_REQUEST },
-        layout(&app, &Viewer(None), "Log in", login_body(&form.next, Some(message))),
-    )
-        .into_response())
+    let token = FormToken::issue(&app, &headers);
+    let page = layout(&app, &Viewer(None), "Log in", login_body(&form.next, Some(message), &token));
+    Ok(token.apply((if blocked { axum::http::StatusCode::TOO_MANY_REQUESTS } else { axum::http::StatusCode::BAD_REQUEST }, page)))
 }
 
 fn agent(headers: &HeaderMap) -> &str {
@@ -150,14 +155,17 @@ struct Registration {
     confirm: String,
     #[serde(default)]
     country: String,
+    #[serde(default)]
+    form_token: String,
 }
 
-fn register_body(form: &Registration, error: Option<&str>) -> Markup {
+fn register_body(form: &Registration, error: Option<&str>, token: &FormToken) -> Markup {
     html! { section.card.auth-card {
         p.muted { "YOUR NEXT PLAY STARTS HERE" } h1 { "Join Shrine" }
         p { "One account for stable, lazer and the community." }
         @if let Some(error) = error { div.notice.error role="alert" { (error) } }
         form.stacked method="post" action="/register" {
+            (token.field())
             (field("username", "Username · 2–15 characters", "text", &form.username))
             (field("email", "Email", "email", &form.email))
             (field("password", "Password · 8–72 characters", "password", ""))
@@ -169,17 +177,20 @@ fn register_body(form: &Registration, error: Option<&str>) -> Markup {
     } }
 }
 
-async fn register_page(State(app): State<AppState>, viewer: Viewer) -> PageResult {
+async fn register_page(State(app): State<AppState>, viewer: Viewer, headers: HeaderMap) -> Result<Response, SiteError> {
     if !app.config.server.allow_registration {
         return Err(SiteError::Forbidden);
     }
-    Ok(layout(&app, &viewer, "Register", register_body(&Registration::default(), None)))
+    let token = FormToken::issue(&app, &headers);
+    let page = layout(&app, &viewer, "Register", register_body(&Registration::default(), None, &token));
+    Ok(token.apply(page))
 }
 
 async fn register(State(app): State<AppState>, headers: HeaderMap, Form(mut f): Form<Registration>) -> Result<Response, SiteError> {
     if !app.config.server.allow_registration {
         return Err(SiteError::Forbidden);
     }
+    FormToken::check(&headers, &f.form_token)?;
     f.username = f.username.trim().into();
     f.email = f.email.trim().to_lowercase();
     f.country = valid_country(&f.country)?.into();
@@ -199,9 +210,9 @@ async fn register(State(app): State<AppState>, headers: HeaderMap, Form(mut f): 
         None
     };
     if let Some(error) = error {
-        return Ok(
-            (axum::http::StatusCode::BAD_REQUEST, layout(&app, &Viewer(None), "Register", register_body(&f, Some(error)))).into_response()
-        );
+        let token = FormToken::issue(&app, &headers);
+        let page = layout(&app, &Viewer(None), "Register", register_body(&f, Some(error), &token));
+        return Ok(token.apply((axum::http::StatusCode::BAD_REQUEST, page)));
     }
     let id = users::create(&app.db, &f.username, &f.email, &f.password, &f.country).await?;
     let cookie = session::start(&app, id, agent(&headers)).await?;
