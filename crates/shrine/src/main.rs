@@ -1,0 +1,210 @@
+//! Shrine: a private osu! server for stable (bancho) and lazer clients.
+
+mod bancho;
+mod beatmaps;
+mod certs;
+mod chat;
+mod commands;
+mod config;
+mod country;
+mod crypto;
+mod lazer;
+mod multiplayer;
+mod online;
+mod replay;
+mod scores;
+mod scoring;
+mod signalr;
+mod state;
+mod users;
+mod web;
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use tracing_subscriber::EnvFilter;
+
+use crate::config::Config;
+
+#[derive(Parser)]
+#[command(name = "shrine", version, about = "A private osu! server for stable and lazer")]
+struct Cli {
+    /// Path to the configuration file.
+    #[arg(short, long, global = true, default_value = "shrine.toml")]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Write an example configuration file.
+    Init,
+    /// Run the server.
+    Serve,
+    /// Create a local CA and a certificate for the configured domain.
+    Certs,
+    /// Manage accounts.
+    #[command(subcommand)]
+    User(UserCommand),
+}
+
+#[derive(Subcommand)]
+enum UserCommand {
+    /// Create an account.
+    Add {
+        username: String,
+        email: String,
+        /// Read from SHRINE_PASSWORD if omitted.
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long, default_value = "XX")]
+        country: String,
+    },
+    /// Change an account's password.
+    Password {
+        username: String,
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// Set an account's privileges: player, supporter, moderator, admin, owner, restricted.
+    Role { username: String, role: String },
+    /// Set an account's country (ISO 3166-1 alpha-2).
+    Country { username: String, country: String },
+    /// Recalculate pp and statistics for every account.
+    Recalc,
+}
+
+fn password_arg(password: Option<String>) -> Result<String> {
+    password.or_else(|| std::env::var("SHRINE_PASSWORD").ok()).context("pass --password or set SHRINE_PASSWORD")
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn,tower_http=info")))
+        .init();
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Init => {
+            if cli.config.exists() {
+                bail!("{} already exists", cli.config.display());
+            }
+            std::fs::write(&cli.config, toml::to_string_pretty(&Config::example())?)?;
+            println!("wrote {}", cli.config.display());
+            Ok(())
+        }
+        Command::Certs => {
+            let config = Config::load(&cli.config)?;
+            certs::generate(&config.data_path("certs"), &config.domain)
+        }
+        Command::Serve => serve(Config::load(&cli.config)?).await,
+        Command::User(cmd) => user_command(Config::load(&cli.config)?, cmd).await,
+    }
+}
+
+async fn serve(config: Config) -> Result<()> {
+    let app = state::App::new(config).await?;
+    let router = |tls: bool| {
+        web::router(app.clone(), tls).layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+            let host = req.headers().get("host").and_then(|h| h.to_str().ok()).unwrap_or("").to_owned();
+            tracing::debug_span!("http", method = %req.method(), host, path = %req.uri().path())
+        }))
+    };
+    tokio::spawn(bancho::reap_idle_sessions(app.clone()));
+    tokio::spawn(lazer::session::reap(app.clone()));
+
+    let mut tasks = tokio::task::JoinSet::new();
+    if let Some(http) = &app.config.http {
+        for &addr in &http.listen {
+            let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
+            tracing::info!("HTTP listening on {addr}");
+            let router = router(false);
+            tasks.spawn(async move { axum::serve(listener, router).await.map_err(anyhow::Error::from) });
+        }
+    }
+    if let Some(https) = &app.config.https {
+        let resolve = |p: &PathBuf| if p.is_relative() { app.config.data_path(p) } else { p.clone() };
+        let (cert, key) = (resolve(&https.cert), resolve(&https.key));
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
+            .await
+            .with_context(|| format!("loading TLS certificate {} (run `shrine certs` to create one)", cert.display()))?;
+        for &addr in &https.listen {
+            // Bind synchronously so a busy or privileged port fails startup instead of a background task.
+            let listener = std::net::TcpListener::bind(addr).with_context(|| format!("binding {addr}"))?;
+            listener.set_nonblocking(true)?;
+            tracing::info!("HTTPS listening on {addr}");
+            let server = axum_server::tls_rustls::from_tcp_rustls(listener, tls.clone())?;
+            let router = router(true);
+            tasks.spawn(async move { server.serve(router.into_make_service()).await.map_err(anyhow::Error::from) });
+        }
+    }
+    tracing::info!("{} is up for domain {}", app.config.server.name, app.config.domain);
+    tokio::select! {
+        result = tasks.join_next() => {
+            result.context("no listeners")???;
+        }
+        _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+    }
+    Ok(())
+}
+
+async fn user_command(config: Config, cmd: UserCommand) -> Result<()> {
+    let db = state::open_db(&config).await?;
+    let find = async |name: &str| users::by_name(&db, name).await?.with_context(|| format!("no user named {name}"));
+    match cmd {
+        UserCommand::Add { username, email, password, country } => {
+            users::validate_username(&username).map_err(anyhow::Error::msg)?;
+            let password = password_arg(password)?;
+            users::validate_password(&password).map_err(anyhow::Error::msg)?;
+            if !country::is_known(&country) && !country.eq_ignore_ascii_case("XX") {
+                bail!("unknown country code {country}");
+            }
+            let id = users::create(&db, &username, &email, &password, &country).await?;
+            println!("created {username} (id {id})");
+        }
+        UserCommand::Password { username, password } => {
+            let user = find(&username).await?;
+            let password = password_arg(password)?;
+            users::validate_password(&password).map_err(anyhow::Error::msg)?;
+            let hash = crypto::hash_password_md5(&crypto::md5_hex(&password))?;
+            sqlx::query("UPDATE users SET password_bcrypt = ? WHERE id = ?").bind(hash).bind(user.id).execute(&db).await?;
+            sqlx::query("DELETE FROM oauth_tokens WHERE user_id = ?").bind(user.id).execute(&db).await?;
+            println!("password changed for {}", user.username);
+        }
+        UserCommand::Role { username, role } => {
+            use users::privileges as p;
+            let user = find(&username).await?;
+            let bits = match role.as_str() {
+                "player" => p::UNRESTRICTED | p::VERIFIED,
+                "supporter" => p::UNRESTRICTED | p::VERIFIED | p::SUPPORTER,
+                "moderator" => p::UNRESTRICTED | p::VERIFIED | p::MODERATOR,
+                "admin" => p::UNRESTRICTED | p::VERIFIED | p::MODERATOR | p::ADMIN,
+                "owner" => p::UNRESTRICTED | p::VERIFIED | p::MODERATOR | p::ADMIN | p::OWNER,
+                "restricted" => p::VERIFIED,
+                other => bail!("unknown role {other}"),
+            };
+            sqlx::query("UPDATE users SET privileges = ? WHERE id = ?").bind(bits).bind(user.id).execute(&db).await?;
+            println!("{} is now {role}", user.username);
+        }
+        UserCommand::Country { username, country } => {
+            let user = find(&username).await?;
+            if !country::is_known(&country) {
+                bail!("unknown country code {country}");
+            }
+            sqlx::query("UPDATE users SET country = ? WHERE id = ?").bind(country.to_ascii_uppercase()).bind(user.id).execute(&db).await?;
+            println!("{} is now from {}", user.username, country.to_ascii_uppercase());
+        }
+        UserCommand::Recalc => {
+            let users: Vec<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE id != 1").fetch_all(&db).await?;
+            for (id,) in &users {
+                for mode in 0..4 {
+                    scoring::recalculate_stats(&db, *id, mode).await?;
+                }
+            }
+            println!("recalculated {} users", users.len());
+        }
+    }
+    Ok(())
+}

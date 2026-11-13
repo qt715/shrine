@@ -1,0 +1,137 @@
+# Shrine
+
+A private osu! server in Rust. One binary serves:
+
+- **osu!stable** through the bancho protocol plus the `osu.<domain>/web/*` endpoints. You connect with stable's built-in `-devserver` flag.
+- **osu!lazer** through an osu-web style API v2, OAuth, the chat notification socket and SignalR (MessagePack) hubs. You connect with the separate endpoint launcher, [`lazer-devserver-patcher`](../lazer-devserver-patcher), because lazer has no devserver flag.
+
+Both clients share accounts, friends, chat, presence and pp. A stable player sees lazer players online and can chat with them, and the reverse works too.
+
+## Status
+
+| Area | stable | lazer |
+|---|---|---|
+| Login, presence, stats, friends | ✅ | ✅ (OAuth password + refresh grants) |
+| Public chat, PMs, `/np`, bot commands | ✅ | ✅ (REST + notification WebSocket, shared with stable) |
+| Score submission, pp (rosu-pp), stats, rank | ✅ (Rijndael-256 decrypted) | ✅ (solo score tokens) |
+| Leaderboards (global / mods / friends / country) | ✅ | ✅ |
+| Replays | ✅ (upload + download) | ✅ (recorded from the spectator hub, served as `.osr`) |
+| Spectating | ✅ | ✅ (lazer → lazer) |
+| Multiplayer | ✅ | ❌ (the hub connects and refuses rooms with a message) |
+| Beatmap search / download | ✅ osu!direct via mirror | ✅ beatmap listing via mirror |
+| In-game registration | ✅ | ✅ |
+| Avatars | ✅ (`data/avatars/<id>.png`) | Guest avatar only (see below) |
+
+Leaderboards are kept per client, because stable's classic score and lazer's standardised score can't be compared. pp and statistics are shared: the best pp play on each map counts, whichever client set it.
+
+## Layout
+
+```
+crates/shrine-bancho   bancho wire protocol: framing, client packet decoding, server packet builders
+crates/shrine          the server
+  bancho/              c.<domain>: login, packet loop, spectating
+  multiplayer.rs       stable matches
+  web/                 host routing, stable /web/*.php, registration, avatars
+  lazer/               API v2, OAuth, chat + notification socket, solo scores
+  signalr/             SignalR MessagePack transport + spectator/metadata/multiplayer hubs
+  beatmaps.rs          mirror client + cache (osu!api v2 shaped JSON, .osu files)
+  scoring.rs scores.rs pp (rosu-pp), accuracy, statistics, leaderboards
+  crypto.rs            Rijndael-256 (stable score encryption), password hashing
+  certs.rs             local CA for HTTPS
+```
+
+```mermaid
+flowchart LR
+  stable[osu!stable -devserver] -->|HTTPS c./osu./a.| shrine
+  lazer[osu!lazer] --> launcher[lazer-server launcher<br/>CLR profiler swaps EndpointConfiguration] -->|HTTPS API v2, WSS, SignalR| shrine
+  shrine[(Shrine)] --> db[(SQLite)]
+  shrine --> mirror[beatmap mirror<br/>catboy.best]
+```
+
+## Setup
+
+You need Rust 1.90 or newer.
+
+```sh
+cargo build --release
+./target/release/shrine init          # writes shrine.toml
+./target/release/shrine certs         # data/certs/{ca.crt,server.crt,server.key}
+SHRINE_PASSWORD='…' ./target/release/shrine user add YourName you@example.com --country DE
+./target/release/shrine user role YourName owner
+./target/release/shrine serve
+```
+
+`shrine.toml` sets the domain (default `shrine.localhost`), the listen addresses, the data directory and the beatmap mirror. stable talks to `c.`, `osu.`, `a.` and `b.<domain>`. On a systemd machine every `*.localhost` name already resolves to loopback, so no hosts entries are needed. Those names resolve to `::1` first, which is why the example config listens on both `127.0.0.1` and `[::1]`.
+
+stable needs HTTPS on port 443. To let an unprivileged process bind it, use either:
+
+```sh
+sudo setcap cap_net_bind_service=+ep target/release/shrine
+# or: sudo sysctl net.ipv4.ip_unprivileged_port_start=443
+```
+
+`shrine certs` creates a local CA once and reuses it. It issues `server.crt` for `<domain>` and `*.<domain>`. Re-run it if you change the domain; you only import the CA once.
+
+### Trusting the CA
+
+- **stable on Windows:** `certutil -user -addstore Root data\certs\ca.crt`
+- **stable under Wine:** Wine's crypt32 reads the host's trust store, so the CA must go into the system store, e.g. `sudo trust anchor --store data/certs/ca.crt` on Arch.
+- **lazer on Linux:** the launcher handles it with no system change (below).
+
+### osu!stable
+
+```
+osu!.exe -devserver shrine.localhost
+```
+
+Registration from the login screen works, or use `shrine user add`.
+
+### osu!lazer
+
+lazer removed its devserver switch, and it only talks HTTPS. Launch it through `lazer-server` from `../lazer-devserver-patcher`:
+
+```sh
+lazer-server --ca-cert /path/to/shrine/data/certs/ca.crt https://osu.shrine.localhost
+# arguments after -- go to lazer, e.g. a beatmap to import:
+lazer-server --ca-cert …/ca.crt https://osu.shrine.localhost -- ~/Downloads/map.osz
+```
+
+The launcher starts the stock, unmodified lazer with a CoreCLR startup profiler attached. The profiler replaces the IL of one method, `OsuGameBase.CreateEndpoints`. Every lazer update keeps working as long as that method's contract does; the launcher refuses to start if the contract changes. `--ca-cert` builds a private CA bundle and points only the child's `SSL_CERT_FILE` at it, so nothing is installed system-wide.
+
+Why not `LD_PRELOAD`? lazer's endpoints live in managed .NET code that CoreCLR JIT-compiles. An `LD_PRELOAD` library could only reach it by hooking CoreCLR internals at unstable native offsets. The profiler API is CoreCLR's supported, environment-variable-activated injection point, the same idea done properly. It also works on Windows, which `LD_PRELOAD` can't. Startup hooks are disabled in lazer's runtimeconfig, so that route is closed. See the launcher's README for details.
+
+Known lazer limitations:
+
+- **Avatars:** lazer only loads images from `*.ppy.sh` (`TrustedDomainOnlineStore`). Lazer users therefore get osu!'s guest avatar instead of a Shrine-hosted one.
+- **Beatmap metadata cache:** lazer reads ranked status for local maps from `assets.ppy.sh/online.db` first, which the launcher does not redirect. Shrine's `beatmaps/lookup` covers maps missing from that cache.
+- **Multiplayer:** lazer multiplayer rooms are not implemented. Use stable for multiplayer.
+- **Cross-client spectating:** stable and lazer use different replay frame formats, so spectating works stable↔stable and lazer↔lazer only.
+
+## Commands
+
+```
+shrine user add <name> <email> [--password …] [--country XX]
+shrine user password <name>
+shrine user role <name> player|supporter|moderator|admin|owner|restricted
+shrine user country <name> <CC>
+shrine user recalc                 # recompute pp/statistics from stored scores
+```
+
+Chat bot commands (PM `Shrine` or use them in a channel): `!help`, `!roll`, `!stats [user]`, `!last`, `!with <mods/acc>` after `/np`. Staff also get `!alert <text>`.
+
+## Scoring rules
+
+- Leaderboards and pp exist for ranked, approved, qualified and loved maps. pp is only awarded on ranked and approved maps, unless `pp_for_loved = true`.
+- Relax, Autopilot, ScoreV2, Target, Cinema and non-allowlisted lazer mods are stored but unranked: they never appear on leaderboards or count towards statistics.
+- pp weighting follows osu!: best play per map, ×0.95 per position over the top 100, plus the bonus for the number of ranked plays.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets
+```
+
+Unit tests cover the bancho framing and packets, Rijndael-256 against py3rijndael (the implementation bancho.py uses), MessagePack mod-settings decoding, `.osr` replay encoding, accuracy and mod conversion.
+
+`docs/research/` has the lazer API and SignalR contracts, transcribed from the lazer source with file:line citations.
