@@ -17,7 +17,8 @@ Source: `/home/user/gh/osu/osu.Game`, commit `8b7b8da`; inspected API request su
 | `CreateChannelRequest` | `@"chat/channels"` | Local (existing) |
 | `CreateNewPrivateMessageRequest` | `@"chat/new"` | Local (existing) |
 | `DeleteFriendRequest` | `$@"friends/{TargetId}"` | Local (existing) |
-| `DownloadBeatmapSetRequest`, `BundledBeatmapDownloadRequest` | `beatmapsets/{id}/download?noVideo=1` | Streamed archive, ordered fallback mirrors |
+| `DownloadBeatmapSetRequest` | `beatmapsets/{id}/download?noVideo=1` | Streamed archive, ordered fallback mirrors |
+| `BundledBeatmapDownloadRequest` | `https://assets.ppy.sh/client-resources/bundled/{id}.osz` | Public bundled archive (absolute URL, no account data) |
 | `DownloadReplayRequest` | `scores/{id}/download` | Stored local replay |
 | `GetMenuContentRequest` | `https://assets.ppy.sh/menu-content.json` | Anonymous public asset (absolute URL) |
 | `GetBeatmapRequest` | `@"beatmaps/lookup"` | Local (existing) |
@@ -74,7 +75,7 @@ Source: `/home/user/gh/osu/osu.Game`, commit `8b7b8da`; inspected API request su
 
 | Source / request | Destination | Behaviour |
 |---|---|---|
-| LocalCachedBeatmapMetadataSource | `https://assets.ppy.sh/client-resources/beatmaps.db.bz2` | Public metadata cache; client-owned, not Shrine account data |
+| LocalCachedBeatmapMetadataSource | `https://assets.ppy.sh/client-resources/online.db.bz2?yyyyMMdd` | Public metadata cache; client-owned, not Shrine account data |
 | OsuMarkdownImage (outside enumerated folders) | `/media-url?url=...` | Bounded raster-image proxy; pinned public DNS, every redirect validated, 10 MiB cap, 15 s overall, five-minute cache |
 | Solo/CreateSoloScoreRequest, SubmitSoloScoreRequest | `beatmaps/{id}/solo/scores[/{token}]` | Existing local token/submission API |
 | Profile score lists | `users/{id}/scores/{best,firsts,recent,pinned}` | Local scores, best-per-map, actual first places, persisted pins |
@@ -89,4 +90,15 @@ On 2026-11-13, curl to official API v2 `news`, `news/{slug}`, `wiki/en/Main_page
 
 Both stable `/d/{id}[n]` and lazer `beatmapsets/{id}/download?noVideo=1` stream through Shrine. `[beatmaps].mirror` is tried first, followed by `fallback_mirrors` (default nerinyan then osu.direct). Each archive request has a five-minute timeout; JSON/HTML mirror errors are not forwarded as archives. A stream already started cannot transparently retry a truncated response.
 
-Search maps category to Mino status, mode to `mode`, genre/language to their mirror names; q/sort/nsfw/played/r/c/e are forwarded when present. Shrine applies local played/rank/favourite filtering, NSFW, genre/language, video/storyboard and leaderboard membership after mirror retrieval. Favourites search uses the local favourite set, rather than only intersecting the first public mirror page. Cursor offset is non-negative and advances by 50 upstream rows. Mino currently ignores `sort` (verified title ascending/descending return identical results); global sort parity is therefore limited by the mirror, not claimed. There are no Shrine-owned map submissions, kudosu events, spotlight competitions or tag taxonomy yet.
+Search maps category to Mino status (`leaderboard`: `1,2,3,4`; `pending`: `-1,0`), mode to `mode`, genre/language to their mirror names. Mino requires literal commas in status lists, not `%2C`; spaces are encoded as `%20`. Shrine applies local played/rank/favourite filtering, NSFW, genre/language, video/storyboard and leaderboard membership after mirror retrieval. Favourites search uses the local favourite set. Cursor offset is non-negative and advances by 50 upstream rows. Mino currently ignores `sort` and `c=featured_artists` (verified identical result IDs), so global sort parity and FA-only filtering are not claimed; the client's default FA toggle does not break first search. There are no Shrine-owned map submissions, kudosu events, spotlight competitions or tag taxonomy.
+
+## Verification (2026-11-13)
+
+- `cargo test`: 29 passed; `cargo clippy --all-targets -- -D warnings`: clean.
+- Isolated stock lazer 2026.1005.0 on private labwc/bwrap, private HOME/XDG/TMP and software GL, against ports 29100/29143. No access to the desktop client or its data.
+- Real profile, news, wiki and changelog rendered; default listing with Featured Artists left enabled and empty search rendered results; `harumachi` search rendered results with that toggle still enabled.
+- Clicking Download in the real listing streamed `beatmapsets/1905863/download`, then runtime logged `Imported ... Harumachi Clover (VINXIS Dopamine Hit) (Natsuko)!`; details showed the green installed check.
+- Default listing HTTP pagination: 47 visible sets in upstream page 1, 48 in page 2, zero overlapping IDs, all leaderboard statuses and non-NSFW. Cursors advance by upstream rows, including filtered rows.
+- Network log `/tmp/shrine-content-lazer/home/.local/share/osu/logs/1794560301.network.log`: no failed Shrine HTTP request after the final server start at 09:05:08 UTC. Earlier intentional server restarts generated connection-refused/reconnect messages; rapid search edits also log expected request cancellation.
+- Both lazer no-video and stable `/d/557118n` archives: HTTP 200, 1,543,573 bytes, eight ZIP entries, `testzip()` clean. Image proxy: public PNG 200; loopback and link-local metadata targets rejected.
+- Screenshots in `/tmp/shrine-content-lazer/`: `profile-scancode.png`, `news-final.png`, `wiki-final.png`, `changelog-relative.png`, `default-listing-verified.png`, `search-verified.png`, `download-import-final.png`.

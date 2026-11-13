@@ -362,6 +362,7 @@ impl Beatmaps {
                 }
             }
         }
+        normalise_search_query(&mut url);
         let response: Value = self.http.get(url).send().await?.error_for_status()?.json().await?;
         response.as_array().cloned().ok_or_else(|| anyhow::anyhow!("Mirror returned a non-array search response"))
     }
@@ -404,4 +405,22 @@ impl Beatmaps {
 /// osu!'s conventional `.osu` filename, with characters Windows forbids removed.
 pub fn osu_filename(artist: &str, title: &str, creator: &str, version: &str) -> String {
     format!("{artist} - {title} ({creator}) [{version}].osu").chars().filter(|c| !"\\/:*?\"<>|".contains(*c)).collect()
+}
+
+fn normalise_search_query(url: &mut reqwest::Url) {
+    // Mino's search grammar parses raw query values: escaped status commas yield no matches.
+    let query = url.query().unwrap_or_default().replace("%2C", ",").replace('+', "%20");
+    url.set_query(Some(&query));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preserves_literal_plus_and_exposes_status_lists() {
+        let mut url = reqwest::Url::parse("https://mirror.invalid/api/v2/search").unwrap();
+        url.query_pairs_mut().append_pair("q", "song + title").append_pair("status", "1,2,3,4");
+        normalise_search_query(&mut url);
+        assert_eq!(url.query(), Some("q=song%20%2B%20title&status=1,2,3,4"));
+    }
 }
