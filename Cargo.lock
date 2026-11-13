@@ -2348,6 +2348,7 @@ dependencies = [
  "rosu-pp",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
  "shrine-bancho",
  "sqlx",
  "thiserror",

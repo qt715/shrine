@@ -45,6 +45,13 @@ enum Command {
     Serve,
     /// Create a local CA and a certificate for the configured domain.
     Certs,
+    /// Write a .reg file that trusts the CA for the current Windows or Wine user
+    /// (`regedit` on Windows, `wine regedit FILE` for a Wine prefix).
+    CaReg {
+        /// Output path.
+        #[arg(default_value = "shrine-ca.reg")]
+        out: PathBuf,
+    },
     /// Manage accounts.
     #[command(subcommand)]
     User(UserCommand),
@@ -98,6 +105,14 @@ async fn main() -> Result<()> {
         Command::Certs => {
             let config = Config::load(&cli.config)?;
             certs::generate(&config.data_path("certs"), &config.domain)
+        }
+        Command::CaReg { out } => {
+            let config = Config::load(&cli.config)?;
+            let ca = config.data_path("certs").join("ca.crt");
+            let pem = std::fs::read_to_string(&ca).with_context(|| format!("reading {} (run `shrine certs` first)", ca.display()))?;
+            std::fs::write(&out, certs::root_store_reg(&pem)?)?;
+            println!("wrote {}", out.display());
+            Ok(())
         }
         Command::Serve => serve(Config::load(&cli.config)?).await,
         Command::User(cmd) => user_command(Config::load(&cli.config)?, cmd).await,

@@ -76,3 +76,31 @@ fn write_private(path: &Path, contents: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// Renders a `.reg` file that adds the PEM certificate `ca_pem` to the current
+/// user's trusted roots. Wine has no `certutil`, but its crypt32 reads this key,
+/// so `wine regedit ca.reg` trusts the CA inside one prefix without touching the
+/// host's system store.
+pub fn root_store_reg(ca_pem: &str) -> Result<Vec<u8>> {
+    use base64::Engine;
+    use sha1::Digest;
+
+    let body: String = ca_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(body.trim()).context("ca.crt is not a PEM certificate")?;
+    let thumbprint = hex::encode_upper(sha1::Sha1::digest(&der));
+    // A serialized CERT_CONTEXT property: CERT_CERT_PROP_ID (32), reserved 1, length, DER.
+    let mut blob = Vec::with_capacity(der.len() + 12);
+    blob.extend_from_slice(&32u32.to_le_bytes());
+    blob.extend_from_slice(&1u32.to_le_bytes());
+    blob.extend_from_slice(&u32::try_from(der.len())?.to_le_bytes());
+    blob.extend_from_slice(&der);
+    let hex: Vec<String> = blob.iter().map(|b| format!("{b:02x}")).collect();
+    let text = format!(
+        "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\Microsoft\\SystemCertificates\\Root\\Certificates\\{thumbprint}]\r\n\"Blob\"=hex:{}\r\n",
+        hex.join(",")
+    );
+    // regedit expects UTF-16LE with a byte order mark.
+    let mut out = vec![0xFF, 0xFE];
+    out.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    Ok(out)
+}

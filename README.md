@@ -75,7 +75,7 @@ sudo setcap cap_net_bind_service=+ep target/release/shrine
 ### Trusting the CA
 
 - **stable on Windows:** `certutil -user -addstore Root data\certs\ca.crt`
-- **stable under Wine:** Wine's crypt32 reads the host's trust store, so the CA must go into the system store, e.g. `sudo trust anchor --store data/certs/ca.crt` on Arch.
+- **stable under Wine:** `shrine ca-reg shrine-ca.reg`, then `WINEPREFIX=… wine regedit shrine-ca.reg`. This trusts the CA inside that prefix only; the host's system store stays untouched. (osu-winello: `osu-wine --wine regedit shrine-ca.reg`.)
 - **lazer on Linux:** the launcher handles it with no system change (below).
 
 ### osu!stable
