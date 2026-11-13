@@ -100,7 +100,11 @@ async fn avatar(State(app): State<AppState>, Path(id): Path<String>) -> Response
             return ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "max-age=60")], data).into_response();
         }
     }
-    (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "image/png")], Body::empty()).into_response()
+    (
+        [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "max-age=60")],
+        Body::from(include_bytes!("site/default-avatar.png").as_slice()),
+    )
+        .into_response()
 }
 
 /// `b.<domain>`: thumbnails and previews are public osu! assets, redirect there.
