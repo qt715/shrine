@@ -43,12 +43,6 @@ impl SessionUser {
 /// The current visitor, logged in or not. Never rejects.
 pub struct Viewer(pub Option<SessionUser>);
 
-impl Viewer {
-    pub fn user(&self) -> Option<&User> {
-        self.0.as_ref().map(|s| &s.user)
-    }
-}
-
 impl FromRequestParts<AppState> for Viewer {
     type Rejection = Infallible;
 
