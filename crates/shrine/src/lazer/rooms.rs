@@ -103,16 +103,15 @@ async fn list(State(app): State<AppState>, user: BearerUser, Query(q): Query<BTr
                 sqlx::query_as("SELECT id, data FROM lazer_rooms ORDER BY id DESC LIMIT 200").fetch_all(&app.db).await?;
             let mut output = Vec::new();
             for (id, data) in data {
-                let room = app
-                    .lazer
-                    .multiplayer
-                    .rooms
-                    .lock()
-                    .await
-                    .get(&id)
-                    .cloned()
-                    .map(Ok)
-                    .unwrap_or_else(|| serde_json::from_str::<Room>(&data))?;
+                let live = app.lazer.multiplayer.rooms.lock().await.get(&id).cloned();
+                let room = match live.map(Ok).unwrap_or_else(|| serde_json::from_str::<Room>(&data)) {
+                    Ok(room) => room,
+                    // One unreadable row (e.g. stored by an older build) must not empty the whole lounge.
+                    Err(error) => {
+                        tracing::warn!(%error, room = id, "skipping unreadable lazer room");
+                        continue;
+                    }
+                };
                 let ended = room.state == 3 || room.ends.is_some_and(|end| end <= crate::online::now());
                 let include = match q.get("mode").map(String::as_str) {
                     Some("ended") => ended,

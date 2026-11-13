@@ -183,6 +183,18 @@ impl Countdown {
     }
 }
 
+/// `RankedPlayDamageInfo`.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Damage {
+    pub damage: i64,
+    pub raw: i64,
+    pub old_life: i64,
+    pub new_life: i64,
+    pub direct: i64,
+    pub multiplier: f64,
+    pub bonus: i64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RankedUser {
     pub rating: i64,
@@ -190,22 +202,20 @@ pub struct RankedUser {
     pub life: i64,
     pub hand: Vec<String>,
     pub wins: i64,
-    pub damage: Option<[i64; 5]>,
-    pub attack_multiplier: f64,
+    pub damage: Option<Damage>,
     pub rounds: BTreeMap<i64, RoundScore>,
 }
 impl RankedUser {
     pub fn new(rating: i64) -> Self {
-        Self {
-            rating,
-            after: rating,
-            life: 1_000_000,
-            hand: Vec::new(),
-            wins: 0,
-            damage: None,
-            attack_multiplier: 1.0,
-            rounds: BTreeMap::new(),
-        }
+        Self { rating, after: rating, life: 1_000_000, hand: Vec::new(), wins: 0, damage: None, rounds: BTreeMap::new() }
+    }
+    /// The official server's `RankedPlayMatchController.Damage`: every player gets a damage info
+    /// each round (lazer's results screen dereferences both), and a player at full life survives one hit.
+    pub fn take_damage(&mut self, direct: i64, multiplier: f64, bonus: i64) {
+        let damage = (direct as f64 * multiplier).ceil() as i64 + bonus;
+        let new_life = (self.life - damage).max(if self.life == 1_000_000 { 1 } else { 0 });
+        self.damage = Some(Damage { damage, raw: direct + bonus, old_life: self.life, new_life, direct, multiplier, bonus });
+        self.life = new_life;
     }
     pub fn write(&self, w: &mut Writer) {
         w.array(7).int(self.rating).int(self.life).array(self.hand.len());
@@ -214,7 +224,7 @@ impl RankedUser {
         }
         w.int(self.after);
         if let Some(d) = self.damage {
-            w.array(7).int(d[0]).int(d[1]).int(d[2]).int(d[3]).int(d[4]).float(self.attack_multiplier).int(0);
+            w.array(7).int(d.damage).int(d.raw).int(d.old_life).int(d.new_life).int(d.direct).float(d.multiplier).int(d.bonus);
         } else {
             w.nil();
         }

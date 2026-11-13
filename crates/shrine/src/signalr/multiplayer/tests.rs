@@ -114,6 +114,15 @@ fn state_transitions_reject_server_owned_and_out_of_order() {
     assert!(user.change_state(6).unwrap());
     assert!(user.change_state(7).is_err());
 }
+#[test]
+fn rating_distribution_always_spans_a_range() {
+    // A single bucket would make lazer's RatingDistributionGraph divide by zero.
+    let one = matchmaking::rating_distribution(&[1500.0, 1510.0]);
+    assert_eq!(one.into_iter().collect::<Vec<_>>(), vec![(1500, 2), (1525, 0)]);
+    let two = matchmaking::rating_distribution(&[1480.0, 1530.0]);
+    assert_eq!(two.into_iter().collect::<Vec<_>>(), vec![(1475, 1), (1525, 1)]);
+    assert!(matchmaking::rating_distribution(&[]).is_empty());
+}
 #[tokio::test]
 async fn ready_load_and_leave_edges() {
     let app = app();

@@ -74,16 +74,48 @@ async fn rating(app: &AppState, user: i32, pool: i64) -> Result<i64> {
         .await?;
     Ok(rating.unwrap_or(1500.0).round() as i64)
 }
+/// Like the official server: every rated player in the pool, bucketed by 25.
+pub(super) fn rating_distribution(ratings: &[f64]) -> BTreeMap<i64, i64> {
+    let mut distribution = BTreeMap::<i64, i64>::new();
+    for rating in ratings {
+        *distribution.entry((rating / 25.0).floor() as i64 * 25).or_default() += 1;
+    }
+    // lazer's graph divides by the rating span, so a lone bucket (common on a small server) would
+    // render NaN and throw; an empty neighbour keeps the span non-zero without changing any count.
+    if distribution.len() == 1 {
+        let only = *distribution.keys().next().expect("one bucket");
+        distribution.insert(only + 25, 0);
+    }
+    distribution
+}
 async fn lobby_status(app: &AppState, q: &Queue) -> Result<()> {
     for (&user, &pool) in &q.lobbies {
         let players = q.waiting.get(&pool).map(Vec::as_slice).unwrap_or_default();
-        let rating = rating(app, user, pool).await?;
+        let ratings: Vec<f64> =
+            sqlx::query_scalar("SELECT rating FROM lazer_matchmaking_ratings WHERE pool_id = ?").bind(pool).fetch_all(&app.db).await?;
+        let distribution = rating_distribution(&ratings);
+        let own: Option<(f64, f64)> =
+            sqlx::query_as("SELECT rating, sigma FROM lazer_matchmaking_ratings WHERE user_id = ? AND pool_id = ?")
+                .bind(user)
+                .bind(pool)
+                .fetch_optional(&app.db)
+                .await?;
         user_notify(app, user, "MatchmakingLobbyStatusChanged", 1, |w| {
             w.array(6).array(players.len());
             for id in players {
                 w.int((*id).into());
             }
-            w.array(1).array(2).int(rating).int(players.len() as i64).int(rating).array(0).float(150.0).int(1);
+            w.array(distribution.len());
+            for (rating, count) in &distribution {
+                w.array(2).int(*rating).int(*count);
+            }
+            w.opt_int(own.map(|(rating, _)| rating.round() as i64)).array(0);
+            if let Some((_, sigma)) = own {
+                w.float(sigma);
+            } else {
+                w.nil();
+            }
+            w.nil();
         });
     }
     Ok(())
@@ -111,7 +143,8 @@ async fn populate_pool(app: &AppState, pool: &Pool) -> Result<Vec<Item>> {
         for map in maps {
             let id = map["id"].as_i64().unwrap_or_default();
             let stars = map["difficulty_rating"].as_f64().unwrap_or_default();
-            if stars < pool.stars || stars >= pool.stars + 1.0 {
+            // Mirrors can return a set more than once; a duplicate would deal the same card twice.
+            if stars < pool.stars || stars >= pool.stars + 1.0 || items.iter().any(|i: &Item| i.map == id) {
                 continue;
             }
             if let Some(map) = app.beatmaps.by_id(id).await? {
@@ -688,27 +721,22 @@ pub fn round_finished(app: &AppState, room: &mut Room) -> Result<()> {
                 );
             }
         }
-        if let Some(top) = scores.first() {
-            let (winner, best) = (top.user_id, top.score);
-            let tied = scores.get(1).is_some_and(|s| s.score == best);
-            if !tied {
-                let personal_multiplier = m.players.get(&winner).map_or(0.5, |u| 0.5 * (u.wins + 1) as f64);
-                if let Some(user) = m.players.get_mut(&winner) {
-                    user.wins += 1;
-                }
-                for (&uid, user) in &mut m.players {
-                    if uid == winner {
-                        continue;
-                    }
-                    let score = scores.iter().find(|s| s.user_id == uid).map_or(0, |s| s.score);
-                    let old = user.life;
-                    let multiplier = 0.5 * m.round as f64 + personal_multiplier;
-                    let damage = 50_000 + ((best - score) as f64 * multiplier).round() as i64;
-                    user.attack_multiplier = multiplier;
-                    user.life = (old - damage).max(0);
-                    user.damage = Some([damage, best - score, old, user.life, 50_000]);
+        // Players without a submitted score count as 0, and only a unique top score wins (official ResultsStage).
+        let score_of = |uid: i32| scores.iter().find(|s| s.user_id == uid).map_or(0, |s| s.score);
+        for user in m.players.values_mut() {
+            user.take_damage(0, 1.0, 0);
+        }
+        let best = m.players.keys().map(|&uid| score_of(uid)).max().unwrap_or_default();
+        let top: Vec<i32> = m.players.keys().copied().filter(|&uid| score_of(uid) == best).collect();
+        if let [winner] = top[..] {
+            let personal_multiplier = 0.5 * (m.players[&winner].wins + 1) as f64;
+            let multiplier = 0.5 * m.round as f64 + personal_multiplier;
+            for (&uid, user) in &mut m.players {
+                if uid != winner {
+                    user.take_damage(best - score_of(uid), multiplier, 50_000);
                 }
             }
+            m.players.get_mut(&winner).expect("winner").wins += 1;
         }
         let ended = if ranked {
             m.players.values().filter(|p| p.life > 0).count() < 2
