@@ -20,6 +20,32 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub beatmaps: BeatmapConfig,
+    #[serde(default)]
+    pub matchmaking: MatchmakingConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MatchmakingConfig {
+    pub enabled: bool,
+    pub quick_play_players: usize,
+    pub quick_play_rounds: usize,
+    pub stage_seconds: u64,
+    pub pool_maps: usize,
+    pub star_bands: Vec<f64>,
+}
+
+impl Default for MatchmakingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            quick_play_players: 2,
+            quick_play_rounds: 3,
+            stage_seconds: 15,
+            pool_maps: 50,
+            star_bands: vec![2.0, 3.0, 4.0, 5.0, 6.0],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +171,7 @@ impl Config {
             }),
             server: ServerConfig::default(),
             beatmaps: BeatmapConfig::default(),
+            matchmaking: MatchmakingConfig::default(),
         }
     }
 

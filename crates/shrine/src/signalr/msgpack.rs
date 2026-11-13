@@ -370,6 +370,68 @@ impl Writer {
         self
     }
 
+    pub fn bool(&mut self, value: bool) -> &mut Self {
+        self.buf.push(if value { 0xc3 } else { 0xc2 });
+        self
+    }
+
+    pub fn float(&mut self, value: f64) -> &mut Self {
+        self.buf.push(0xcb);
+        self.buf.extend(value.to_be_bytes());
+        self
+    }
+
+    pub fn opt_int(&mut self, value: Option<i64>) -> &mut Self {
+        match value {
+            Some(value) => self.int(value),
+            None => self.nil(),
+        }
+    }
+
+    pub fn union(&mut self, tag: i64) -> &mut Self {
+        self.array(2).int(tag)
+    }
+
+    /// MessagePack-CSharp DateTimeOffset: UTC timestamp extension and offset minutes.
+    pub fn datetime(&mut self, seconds: i64) -> &mut Self {
+        self.array(2);
+        if let Ok(seconds) = u32::try_from(seconds) {
+            self.buf.extend([0xd6, 0xff]);
+            self.buf.extend(seconds.to_be_bytes());
+        } else {
+            self.buf.extend([0xc7, 12, 0xff, 0, 0, 0, 0]);
+            self.buf.extend(seconds.to_be_bytes());
+        }
+        self.int(0)
+    }
+
+    pub fn primitive(&mut self, value: &serde_json::Value) -> &mut Self {
+        match value {
+            serde_json::Value::Bool(v) => self.bool(*v),
+            serde_json::Value::String(v) => self.str(v),
+            serde_json::Value::Number(v) => match v.as_i64() {
+                Some(v) => self.int(v),
+                None => self.float(v.as_f64().unwrap_or_default()),
+            },
+            _ => self.nil(),
+        }
+    }
+
+    pub fn api_mods(&mut self, mods: &serde_json::Value) -> &mut Self {
+        let mods = mods.as_array().map(Vec::as_slice).unwrap_or_default();
+        self.array(mods.len());
+        for m in mods {
+            self.array(2).str(m["acronym"].as_str().unwrap_or_default());
+            let settings = m["settings"].as_object();
+            self.array(settings.map_or(0, |s| s.len()));
+            if let Some(settings) = settings {
+                for (key, value) in settings {
+                    self.str(key).primitive(value);
+                }
+            }
+        }
+        self
+    }
     /// Appends an already-encoded value.
     pub fn raw(&mut self, bytes: &[u8]) -> &mut Self {
         self.buf.extend_from_slice(bytes);

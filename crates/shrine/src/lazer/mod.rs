@@ -8,6 +8,7 @@ pub mod chat;
 mod json;
 pub mod presence;
 pub mod scores;
+pub mod rooms;
 pub mod session;
 
 use std::sync::atomic::AtomicI64;
@@ -30,6 +31,7 @@ pub struct LazerState {
     pub pm_channels: DashMap<(i32, i32), i64>,
     pub pm_channels_rev: DashMap<i64, (i32, i32)>,
     pub next_pm_channel: AtomicI64,
+    pub multiplayer: signalr::multiplayer::MultiplayerState,
 }
 
 pub fn router() -> Router<AppState> {
@@ -60,7 +62,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v2/beatmapsets/{id}/download", get(download))
         .route("/api/v2/scores/{id}/download", get(scores::download_replay))
         .route("/api/v2/rankings/{mode}/{kind}", get(rankings))
-        .route("/api/v2/rooms", get(empty_list))
+        .merge(rooms::router())
         .route("/api/v2/notifications", get(chat::notifications))
         .route("/notifications", get(chat::socket))
         .route("/api/v2/chat/updates", get(chat::updates))

@@ -308,6 +308,6 @@ async fn on_disconnect(app: &AppState, conn: &Arc<Conn>) {
             metadata::disconnected(app, conn);
             crate::lazer::session::disconnect(app, conn.user_id).await;
         }
-        Hub::Multiplayer => {}
+        Hub::Multiplayer => multiplayer::disconnected(app, conn).await,
     }
 }

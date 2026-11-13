@@ -17,7 +17,7 @@ Both clients share accounts, friends, chat, presence and pp. A stable player see
 | Leaderboards (global / mods / friends / country) | ✅ | ✅ |
 | Replays | ✅ (upload + download) | ✅ (recorded from the spectator hub, served as `.osr`) |
 | Spectating | ✅ | ✅ (lazer → lazer) |
-| Multiplayer | ✅ | ❌ (the hub connects and refuses rooms with a message) |
+| Multiplayer | ✅ | ✅ (rooms, teams, playlists, quick play and ranked play) |
 | Beatmap search / download | ✅ osu!direct via mirror | ✅ beatmap listing via mirror |
 | In-game registration | ✅ | ✅ |
 | Avatars | ✅ (`data/avatars/<id>.png`) | Guest avatar only (see below) |
@@ -104,7 +104,7 @@ Known lazer limitations:
 
 - **Avatars:** lazer only loads images from `*.ppy.sh` (`TrustedDomainOnlineStore`). Lazer users therefore get osu!'s guest avatar instead of a Shrine-hosted one.
 - **Beatmap metadata cache:** lazer reads ranked status for local maps from `assets.ppy.sh/online.db` first, which the launcher does not redirect. Shrine's `beatmaps/lookup` covers maps missing from that cache.
-- **Multiplayer:** lazer multiplayer rooms are not implemented. Use stable for multiplayer.
+- **Matchmaking:** quick play requires two players by default (`quick_play_players`, configurable down to one); ranked play requires exactly two. Pools are generated from ranked mirror maps for each ruleset and configured star band. `[matchmaking]` defaults work without configuration; `star_bands`, `pool_maps`, `quick_play_rounds` and `stage_seconds` customise pool selection and pacing. Duels are unrated.
 - **Cross-client spectating:** stable and lazer use different replay frame formats, so spectating works stable↔stable and lazer↔lazer only.
 
 ## Commands
