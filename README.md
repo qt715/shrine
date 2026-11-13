@@ -32,6 +32,7 @@ crates/shrine          the server
   bancho/              c.<domain>: login, packet loop, spectating
   multiplayer.rs       stable matches
   web/                 host routing, stable /web/*.php, registration, avatars
+  web/site/            the website (server-rendered HTML): profiles, rankings, beatmaps, scores, rooms, account, admin
   lazer/               API v2, OAuth, chat + notification socket, solo scores
   signalr/             SignalR MessagePack transport + spectator/metadata/multiplayer hubs
   beatmaps.rs          mirror client + cache (osu!api v2 shaped JSON, .osu files)
@@ -109,6 +110,26 @@ lazer notes:
 
 Non-room lazer endpoints and upstream restrictions are documented in [the endpoint inventory](docs/lazer-endpoints.md).
 `[beatmaps].fallback_mirrors` lists archive mirrors after `mirror` (defaults: nerinyan, osu.direct).
+
+## Website
+
+`https://osu.<domain>/` serves the website from the same binary: server-rendered HTML, no JavaScript build, one stylesheet. It lives at the URLs both clients already open, so in-game links land on real pages:
+
+| Page | URL |
+|---|---|
+| Front page: online players, this week's top plays, how to connect | `/` |
+| Profiles: per-mode stats with global and country rank, best/first/recent/pinned plays, favourites, multiplayer history | `/users/{id}`, `/users/{id}/{mode}`, `/u/{id}` |
+| Player search | `/users?q=` |
+| Rankings by pp or ranked score, per mode and country | `/rankings/{mode}/performance`, `/rankings/{mode}/score` |
+| Beatmaps known to the server, and set pages with per-client leaderboards | `/beatmapsets`, `/beatmapsets/{id}`, `/b/{id}`, `/s/{id}` |
+| Scores with replay download | `/scores/{id}`, `/scores/{id}/download` |
+| Multiplayer, playlist and ranked-play history | `/multiplayer/rooms`, `/multiplayer/rooms/{id}` |
+| Log in, register, account settings (avatar, username, password, email, country, about me, sessions) | `/login`, `/register`, `/account` |
+| Admin: server stats, roles, restrictions, silences, renames, password resets, score wipes, audit log | `/admin` |
+
+Website sessions are cookies (`HttpOnly`, `SameSite=Lax`, `Secure` on HTTPS) and every form carries a per-session CSRF token. Logins are throttled per username and per client address. There is no email delivery, so a forgotten password is reset by an admin, who gets a one-time temporary password to pass on.
+
+Restricted players disappear from public pages; admins still see them. Restricting someone ends their website sessions and lazer tokens at once; stable is turned away at its next poll. stable multiplayer matches aren't stored, so only lazer rooms have history pages.
 
 ## Commands
 

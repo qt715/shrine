@@ -67,7 +67,9 @@ form.inline { display: inline; margin: 0; }
 
 /* Surfaces */
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 20px; box-shadow: var(--shadow); margin-bottom: 16px; }
-.card > :first-child, .card > header:first-child > :first-child { margin-top: 0; }
+.card h2 { margin-top: 0; }
+.card > * + h2, .card > * + h3 { margin-top: 22px; }
+.card > :first-child { margin-top: 0; }
 .card > :last-child { margin-bottom: 0; }
 .grid { display: grid; gap: 16px; }
 .grid.two { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
@@ -131,6 +133,17 @@ form.stacked input:not([type=checkbox]):not([type=radio]), form.stacked select, 
 .grade-c { color: #c58cf2; }
 .grade-d { color: #f07178; }
 .grade-f { color: var(--muted); }
+@media (prefers-color-scheme: light) {
+  .grade-xh, .grade-sh { color: #7d8799; }
+  .grade-x, .grade-s { color: #c08a00; }
+  .grade-a { color: #1f9d5c; }
+  .grade-b { color: #2878c8; }
+  .client-stable { color: #9a6b00; }
+  .client-lazer { color: #6b46d6; }
+  .status-ranked, .status-approved { color: #2c6fd1; }
+  .status-qualified { color: #138a74; }
+  .status-loved { color: #c43c7c; }
+}
 .mods { display: inline-flex; gap: 3px; flex-wrap: wrap; }
 .mod { font-size: 0.72rem; font-weight: 700; padding: 0 5px; border-radius: 4px; background: var(--surface-2); border: 1px solid var(--border); }
 .map { color: var(--fg); }
