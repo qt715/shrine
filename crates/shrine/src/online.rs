@@ -364,7 +364,15 @@ impl Online {
 
     /// Sends a public message to every member except the sender's own client.
     /// `msg_id` is the stored message id (lazer needs it).
-    pub fn send_to_channel(&self, name: &str, sender: &Identity, sender_kind: Option<ClientKind>, text: &str, msg_id: i64) -> bool {
+    pub fn send_to_channel(
+        &self,
+        config: &crate::config::Config,
+        name: &str,
+        sender: &Identity,
+        sender_kind: Option<ClientKind>,
+        text: &str,
+        msg_id: i64,
+    ) -> bool {
         let Some(channel) = self.channel(name) else {
             return false;
         };
@@ -390,7 +398,7 @@ impl Online {
                 }
                 ClientKind::Lazer => {
                     if let Some(s) = self.lazer(user_id) {
-                        s.send_lazer_event(crate::lazer::chat::message_event(msg_id, channel_id, sender, text));
+                        s.send_lazer_event(crate::lazer::chat::message_event(config, msg_id, channel_id, sender, text));
                     }
                 }
             }

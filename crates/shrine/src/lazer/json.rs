@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
+use crate::config::Config;
 use crate::online::ModeStats;
 use crate::scores::ScoreRow;
 use crate::scoring;
@@ -64,11 +65,19 @@ pub fn statistics(s: &ModeStats) -> Value {
     })
 }
 
-/// lazer refuses to load images from hosts outside `*.ppy.sh`
-/// (TrustedDomainOnlineStore), so per-user avatars served by Shrine would only
-/// produce "blocking resource lookup" notifications. osu!'s static guest
-/// avatar is the one image that is both allowed and not another person's.
-pub const LAZER_AVATAR: &str = "https://osu.ppy.sh/images/layout/avatar-guest@2x.png";
+/// `{web base}/a/{id}?{version}`. Stock lazer only loads images from `*.ppy.sh`;
+/// the Shrine launcher also trusts the server's own API/website host, which is
+/// why this uses the web host rather than `a.<domain>`. The version (avatar file
+/// mtime) changes the URL when a player uploads a new picture, because lazer
+/// caches textures by URL for the whole session.
+pub fn avatar_url(config: &Config, id: i64) -> String {
+    let version = ["png", "jpg"]
+        .iter()
+        .find_map(|ext| std::fs::metadata(config.data_path(format!("avatars/{id}.{ext}"))).ok()?.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    format!("{}/a/{id}?{version}", crate::web::base_url(config))
+}
 
 /// Compact user for leaderboards, chat and score listings.
 pub fn compact_user(app: &AppState, id: i64, username: &str, country: &str) -> Value {
@@ -76,7 +85,7 @@ pub fn compact_user(app: &AppState, id: i64, username: &str, country: &str) -> V
         "id": id,
         "username": username,
         "country_code": country,
-        "avatar_url": LAZER_AVATAR,
+        "avatar_url": avatar_url(&app.config, id),
         "is_online": app.online.is_online(id as i32),
         "is_bot": id == i64::from(crate::users::BOT_ID),
         "is_supporter": true,

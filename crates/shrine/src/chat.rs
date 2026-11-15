@@ -39,7 +39,7 @@ async fn persist(app: &AppState, sender_id: i32, channel: Option<&str>, target_i
 pub async fn send_public(app: &AppState, sender: &Session, channel: &str, text: &str) -> Result<i64> {
     let text: String = text.chars().take(MAX_MESSAGE_LEN).collect();
     let id = persist(app, sender.id(), Some(channel), None, &text, true).await?;
-    app.online.send_to_channel(channel, &sender.identity, Some(sender.kind), &text, id);
+    app.online.send_to_channel(&app.config, channel, &sender.identity, Some(sender.kind), &text, id);
     if let Some(reply) = commands::run(app, sender, &text).await {
         bot_to_channel(app, channel, &reply).await?;
     }
@@ -49,7 +49,7 @@ pub async fn send_public(app: &AppState, sender: &Session, channel: &str, text: 
 /// The bot speaks in a channel, to every member including the command's author.
 pub async fn bot_to_channel(app: &AppState, channel: &str, text: &str) -> Result<()> {
     let id = persist(app, BOT_ID, Some(channel), None, text, true).await?;
-    app.online.send_to_channel(channel, &bot_identity(), None, text, id);
+    app.online.send_to_channel(&app.config, channel, &bot_identity(), None, text, id);
     Ok(())
 }
 

@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use super::auth::BearerUser;
 use super::json as j;
+use crate::config::Config;
 use crate::online::{Identity, Session};
 use crate::state::AppState;
 use crate::users;
@@ -65,7 +66,7 @@ fn pm_partner(app: &AppState, channel_id: i64, me: i32) -> Option<i32> {
     }
 }
 
-pub fn message_json(msg_id: i64, channel_id: i64, sender: &Identity, text: &str, timestamp: i64) -> Value {
+pub fn message_json(config: &Config, msg_id: i64, channel_id: i64, sender: &Identity, text: &str, timestamp: i64) -> Value {
     let (is_action, content) = split_action(text);
     json!({
         "message_id": msg_id,
@@ -74,36 +75,36 @@ pub fn message_json(msg_id: i64, channel_id: i64, sender: &Identity, text: &str,
         "timestamp": j::iso(timestamp),
         "content": content,
         "sender_id": sender.id,
-        "sender": sender_json(sender),
+        "sender": sender_json(config, sender),
     })
 }
 
-fn sender_json(sender: &Identity) -> Value {
+fn sender_json(config: &Config, sender: &Identity) -> Value {
     json!({
         "id": sender.id,
         "username": sender.username,
         "country_code": sender.country,
-        "avatar_url": super::json::LAZER_AVATAR,
+        "avatar_url": j::avatar_url(config, sender.id.into()),
         "is_bot": sender.id == users::BOT_ID,
     })
 }
 
 /// `chat.message.new` for one message.
-pub fn message_event(msg_id: i64, channel_id: i64, sender: &Identity, text: &str) -> Value {
-    let mut message = message_json(msg_id, channel_id, sender, text, crate::online::now());
+pub fn message_event(config: &Config, msg_id: i64, channel_id: i64, sender: &Identity, text: &str) -> Value {
+    let mut message = message_json(config, msg_id, channel_id, sender, text, crate::online::now());
     message.as_object_mut().map(|m| m.remove("sender"));
-    json!({"event": "chat.message.new", "data": {"messages": [message], "users": [sender_json(sender)]}})
+    json!({"event": "chat.message.new", "data": {"messages": [message], "users": [sender_json(config, sender)]}})
 }
 
 pub fn deliver_private(app: &AppState, to: &Session, sender: &Identity, msg_id: i64, text: &str) {
     let channel = pm_channel_id(app, sender.id, to.id());
-    to.send_lazer_event(message_event(msg_id, channel, sender, text));
+    to.send_lazer_event(message_event(&app.config, msg_id, channel, sender, text));
 }
 
 /// Shows a PM the user sent from stable in their lazer client too.
 pub fn deliver_private_echo(app: &AppState, own: &Session, target_id: i32, msg_id: i64, text: &str) {
     let channel = pm_channel_id(app, own.id(), target_id);
-    own.send_lazer_event(message_event(msg_id, channel, &own.identity, text));
+    own.send_lazer_event(message_event(&app.config, msg_id, channel, &own.identity, text));
 }
 
 fn public_channel_json(ch: &crate::online::Channel, last_message_id: i64) -> Value {
@@ -119,7 +120,7 @@ fn public_channel_json(ch: &crate::online::Channel, last_message_id: i64) -> Val
     })
 }
 
-fn pm_channel_json(channel_id: i64, partner: &users::User) -> Value {
+fn pm_channel_json(config: &Config, channel_id: i64, partner: &users::User) -> Value {
     json!({
         "channel_id": channel_id,
         "name": partner.username,
@@ -128,7 +129,7 @@ fn pm_channel_json(channel_id: i64, partner: &users::User) -> Value {
         "users": [partner.id],
         "last_message_id": 0,
         "message_length_limit": MESSAGE_LIMIT,
-        "icon": super::json::LAZER_AVATAR,
+        "icon": j::avatar_url(config, partner.id),
     })
 }
 
@@ -162,7 +163,7 @@ pub async fn get_channel(State(app): State<AppState>, user: BearerUser, Path(id)
     if let Some(partner_id) = pm_partner(&app, id, user.id) {
         let Ok(Some(partner)) = users::by_id(&app.db, i64::from(partner_id)).await else { return not_found() };
         let users = vec![j::compact_user(&app, partner.id, &partner.username, &partner.country)];
-        return Json(json!({"channel": pm_channel_json(id, &partner), "users": users})).into_response();
+        return Json(json!({"channel": pm_channel_json(&app.config, id, &partner), "users": users})).into_response();
     }
     let Some(ch) = app.online.channel_by_id(id) else { return not_found() };
     let name = ch.lock().name.clone();
@@ -203,12 +204,12 @@ pub async fn leave_channel(State(app): State<AppState>, user: BearerUser, Path((
 
 type MessageRow = (i64, i64, String, String, String, i64);
 
-fn rows_to_json(rows: Vec<MessageRow>, channel_id: i64) -> Vec<Value> {
+fn rows_to_json(config: &Config, rows: Vec<MessageRow>, channel_id: i64) -> Vec<Value> {
     rows.into_iter()
         .rev()
         .map(|(id, sender_id, username, country, content, ts)| {
             let sender = Identity { id: sender_id as i32, username, country, client_privileges: 0, is_staff: false };
-            message_json(id, channel_id, &sender, &content, ts)
+            message_json(config, id, channel_id, &sender, &content, ts)
         })
         .collect()
 }
@@ -238,7 +239,7 @@ async fn history(app: &AppState, me: i32, channel_id: i64) -> anyhow::Result<Opt
     } else {
         return Ok(None);
     };
-    Ok(Some(rows_to_json(rows, channel_id)))
+    Ok(Some(rows_to_json(&app.config, rows, channel_id)))
 }
 
 pub async fn get_messages(State(app): State<AppState>, user: BearerUser, Path(id): Path<i64>) -> Response {
@@ -284,7 +285,7 @@ pub async fn post_message(State(app): State<AppState>, user: BearerUser, Path(id
     };
     match post_to(&app, &session, id, &text).await {
         Ok(Some(msg_id)) => {
-            let mut v = message_json(msg_id, id, &session.identity, &text, crate::online::now());
+            let mut v = message_json(&app.config, msg_id, id, &session.identity, &text, crate::online::now());
             v["uuid"] = json!(form.text("uuid"));
             Json(v).into_response()
         }
@@ -307,7 +308,7 @@ pub async fn new_pm(State(app): State<AppState>, user: BearerUser, form: FormFie
     let channel_id = pm_channel_id(&app, user.id, target_id);
     match post_to(&app, &session, channel_id, &text).await {
         Ok(Some(msg_id)) => {
-            let mut msg = message_json(msg_id, channel_id, &session.identity, &text, crate::online::now());
+            let mut msg = message_json(&app.config, msg_id, channel_id, &session.identity, &text, crate::online::now());
             msg["uuid"] = json!(form.text("uuid"));
             Json(json!({"new_channel_id": channel_id, "message": msg})).into_response()
         }
@@ -365,10 +366,10 @@ pub async fn updates(State(app): State<AppState>, user: BearerUser, Query(q): Qu
         if !presence.iter().any(|p| p["channel_id"] == channel)
             && let Ok(Some(partner)) = users::by_id(&app.db, sender_id).await
         {
-            presence.push(pm_channel_json(channel, &partner));
+            presence.push(pm_channel_json(&app.config, channel, &partner));
         }
         let sender = Identity { id: sender_id as i32, username, country, client_privileges: 0, is_staff: false };
-        messages.push(message_json(id, channel, &sender, &content, ts));
+        messages.push(message_json(&app.config, id, channel, &sender, &content, ts));
     }
     Json(json!({"presence": presence, "messages": messages, "silences": []})).into_response()
 }
