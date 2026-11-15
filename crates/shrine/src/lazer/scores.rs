@@ -271,6 +271,12 @@ fn default_limit() -> i64 {
     10
 }
 
+/// SQL condition (on `s`) for a profile's "Recent Plays (24h)": the last 24 hours, fails included by default.
+pub(super) fn recent_condition(include_fails: bool) -> String {
+    let since = crate::online::now() - 86_400;
+    if include_fails { format!("AND s.created_at > {since}") } else { format!("AND s.passed=1 AND s.created_at > {since}") }
+}
+
 pub async fn user_scores(
     State(app): State<AppState>,
     _user: BearerUser,
@@ -280,9 +286,11 @@ pub async fn user_scores(
     let mode = q.mode.as_deref().and_then(j::mode_from_name).unwrap_or(0);
     let limit = q.limit.clamp(1, 100);
     let order = if kind == "recent" { "s.id DESC" } else { "s.pp DESC, s.score DESC, s.id DESC" };
+    // "Recent Plays (24h)" includes fails, as on osu!. lazer never sends
+    // `include_fails`, so only an explicit `include_fails=0` hides them.
+    let recent = recent_condition(q.include_fails != Some(0));
     let passed = match kind.as_str() {
-        "recent" if q.include_fails == Some(1) => "",
-        "recent" => "AND s.passed=1",
+        "recent" => recent.as_str(),
         "best" => {
             "AND s.passed=1 AND s.pp>0 AND s.unranked=0
             AND NOT EXISTS(SELECT 1 FROM scores x WHERE x.user_id=s.user_id AND x.beatmap_id=s.beatmap_id

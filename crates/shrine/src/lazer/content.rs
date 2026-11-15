@@ -435,9 +435,10 @@ pub(super) async fn profile_counts(app: &AppState, user: i64, mode: u8, value: &
     ] {
         value[field] = json!(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql)).bind(user).fetch_one(&app.db).await?);
     }
+    let recent = format!("1=1 {}", super::scores::recent_condition(true));
     for (field, condition) in [
         ("scores_best_count", "s.passed=1 AND s.pp>0 AND s.unranked=0"),
-        ("scores_recent_count", "s.passed=1"),
+        ("scores_recent_count", recent.as_str()),
         ("scores_pinned_count", "EXISTS(SELECT 1 FROM lazer_pins p WHERE p.user_id=s.user_id AND p.score_id=s.id)"),
         (
             "scores_first_count",
