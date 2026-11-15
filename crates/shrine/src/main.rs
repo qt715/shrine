@@ -128,6 +128,11 @@ async fn serve(config: Config) -> Result<()> {
         }))
     };
     signalr::multiplayer::close_orphaned_rooms(&app).await?;
+    let restatused = app.beatmaps.apply_rank_policy().await?;
+    if restatused > 0 {
+        let players = scoring::recalculate_all(&app.db).await?;
+        tracing::info!(difficulties = restatused, players, "beatmap statuses follow the rank_all setting; statistics recalculated");
+    }
     tokio::spawn(bancho::reap_idle_sessions(app.clone()));
     tokio::spawn(lazer::session::reap(app.clone()));
 
@@ -215,13 +220,7 @@ async fn user_command(config: Config, cmd: UserCommand) -> Result<()> {
             println!("{} is now from {}", user.username, country.to_ascii_uppercase());
         }
         UserCommand::Recalc => {
-            let users: Vec<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE id != 1").fetch_all(&db).await?;
-            for (id,) in &users {
-                for mode in 0..4 {
-                    scoring::recalculate_stats(&db, *id, mode).await?;
-                }
-            }
-            println!("recalculated {} users", users.len());
+            println!("recalculated {} users", scoring::recalculate_all(&db).await?);
         }
     }
     Ok(())

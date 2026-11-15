@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use dashmap::DashMap;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, FromRow, SqlitePool};
 
 use crate::config::{BeatmapConfig, Config};
@@ -21,6 +21,63 @@ pub mod status {
     pub const APPROVED: i64 = 2;
     pub const QUALIFIED: i64 = 3;
     pub const LOVED: i64 = 4;
+}
+
+/// Which status Shrine serves for a difficulty (see `[beatmaps] rank_all`).
+#[derive(Debug, Clone, Copy)]
+pub struct RankPolicy {
+    /// `Some(cap)` when every difficulty up to `cap` nomod stars counts as ranked.
+    rank_all_max_stars: Option<f64>,
+}
+
+impl RankPolicy {
+    pub fn new(config: &BeatmapConfig) -> Self {
+        Self { rank_all_max_stars: config.rank_all.then_some(config.rank_all_max_stars) }
+    }
+
+    pub fn ranks_all(self) -> bool {
+        self.rank_all_max_stars.is_some()
+    }
+
+    pub fn status(self, official: i64, stars: f64) -> i64 {
+        match self.rank_all_max_stars {
+            Some(cap) if stars <= cap && !matches!(official, status::RANKED | status::APPROVED) => status::RANKED,
+            _ => official,
+        }
+    }
+
+    /// Rewrites the statuses of an osu!api v2 beatmapset (from the mirror) to the
+    /// served ones. The set itself counts as ranked once any difficulty is.
+    /// Converts share their difficulty's id and leaderboard, so they follow the
+    /// original difficulty's star rating, not their own.
+    pub fn apply_to_set(self, set: &mut Value) {
+        if self.rank_all_max_stars.is_none() {
+            return;
+        }
+        let mut promoted = Vec::new();
+        for b in set.get_mut("beatmaps").and_then(Value::as_array_mut).into_iter().flatten() {
+            let official = b["ranked"].as_i64().unwrap_or(status::PENDING);
+            if self.status(official, b["difficulty_rating"].as_f64().unwrap_or(f64::INFINITY)) != official {
+                b["ranked"] = json!(status::RANKED);
+                b["status"] = json!("ranked");
+                promoted.extend(b["id"].as_i64());
+            }
+        }
+        for b in set.get_mut("converts").and_then(Value::as_array_mut).into_iter().flatten() {
+            if b["id"].as_i64().is_some_and(|id| promoted.contains(&id)) {
+                b["ranked"] = json!(status::RANKED);
+                b["status"] = json!("ranked");
+            }
+        }
+        let promoted = !promoted.is_empty();
+        if promoted && !matches!(set["ranked"].as_i64(), Some(status::RANKED | status::APPROVED)) {
+            set["ranked"] = json!(status::RANKED);
+            set["status"] = json!("ranked");
+            if set["ranked_date"].is_null() {
+                set["ranked_date"] = set["last_updated"].clone();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -48,6 +105,8 @@ pub struct Beatmap {
     pub plays: i64,
     pub passes: i64,
     pub fetched_at: i64,
+    /// The mirror's status; `status` is the served one (see [`RankPolicy`]).
+    pub official_status: i64,
 }
 
 impl Beatmap {
@@ -74,8 +133,9 @@ impl Beatmap {
         format!("{} - {} [{}]", self.artist, self.title, self.version)
     }
 
+    /// Officially final statuses never change, so their metadata isn't refreshed.
     fn is_frozen(&self) -> bool {
-        matches!(self.status, status::RANKED | status::APPROVED | status::LOVED)
+        matches!(self.official_status, status::RANKED | status::APPROVED | status::LOVED)
     }
 }
 
@@ -89,6 +149,7 @@ pub struct Beatmaps {
     missing: DashMap<String, Instant>,
     /// Serialises fetches per key so concurrent requests share one download.
     inflight: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    pub policy: RankPolicy,
 }
 
 const NEGATIVE_TTL: Duration = Duration::from_secs(600);
@@ -103,6 +164,7 @@ impl Beatmaps {
             refresh_secs: config.beatmaps.unranked_refresh_secs,
             missing: DashMap::new(),
             inflight: DashMap::new(),
+            policy: RankPolicy::new(&config.beatmaps),
         }
     }
 
@@ -170,21 +232,28 @@ impl Beatmaps {
     }
 
     /// osu!api v2 shaped beatmapset JSON (with `beatmaps`), fetched if unknown.
+    /// Statuses are the served ones (see [`RankPolicy`]).
     pub async fn set_json(&self, set_id: i64) -> Result<Option<Value>> {
         let row: Option<(String, i64)> =
             sqlx::query_as("SELECT data, fetched_at FROM beatmapsets WHERE id = ?").bind(set_id).fetch_optional(&self.db).await?;
+        // The stored JSON is the mirror's, so `ranked` here is the official status.
+        let cached = |data: &str| -> Result<Value> {
+            let mut json: Value = serde_json::from_str(data)?;
+            self.policy.apply_to_set(&mut json);
+            Ok(json)
+        };
         if let Some((data, fetched_at)) = &row {
-            let json: Value = serde_json::from_str(data)?;
-            let frozen = matches!(json["ranked"].as_i64(), Some(status::RANKED | status::APPROVED | status::LOVED));
+            let official: Value = serde_json::from_str(data)?;
+            let frozen = matches!(official["ranked"].as_i64(), Some(status::RANKED | status::APPROVED | status::LOVED));
             if frozen || now() - fetched_at < self.refresh_secs {
-                return Ok(Some(json));
+                return cached(data).map(Some);
             }
         }
         match self.fetch_set(set_id).await {
             Ok(json) => Ok(json),
             Err(e) if row.is_some() => {
                 tracing::warn!("refreshing beatmapset {set_id} failed, serving cached data: {e:#}");
-                Ok(Some(serde_json::from_str(&row.unwrap().0)?))
+                cached(&row.unwrap().0).map(Some)
             }
             Err(e) => Err(e),
         }
@@ -211,6 +280,7 @@ impl Beatmaps {
     }
 
     /// Fetches a set from the mirror and upserts it plus all its beatmaps.
+    /// Returns it with served statuses.
     pub async fn fetch_set(&self, set_id: i64) -> Result<Option<Value>> {
         let Some(set) = self.get_json(&format!("api/v2/s/{set_id}")).await? else {
             return Ok(None);
@@ -239,17 +309,18 @@ impl Beatmaps {
             // md5 row must go or the UNIQUE(md5) of another id could collide.
             sqlx::query("DELETE FROM beatmaps WHERE md5 = ? AND id != ?").bind(md5).bind(id).execute(&mut *tx).await?;
             sqlx::query(
-                "INSERT INTO beatmaps (id, set_id, md5, status, mode, artist, title, version, creator, filename, total_length, max_combo, bpm, cs, ar, od, hp, stars, last_update, fetched_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "INSERT INTO beatmaps (id, set_id, md5, status, mode, artist, title, version, creator, filename, total_length, max_combo, bpm, cs, ar, od, hp, stars, last_update, fetched_at, official_status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(id) DO UPDATE SET set_id = excluded.set_id, md5 = excluded.md5, status = excluded.status, mode = excluded.mode,
                    artist = excluded.artist, title = excluded.title, version = excluded.version, creator = excluded.creator, filename = excluded.filename,
                    total_length = excluded.total_length, max_combo = excluded.max_combo, bpm = excluded.bpm, cs = excluded.cs, ar = excluded.ar,
-                   od = excluded.od, hp = excluded.hp, stars = excluded.stars, last_update = excluded.last_update, fetched_at = excluded.fetched_at",
+                   od = excluded.od, hp = excluded.hp, stars = excluded.stars, last_update = excluded.last_update, fetched_at = excluded.fetched_at,
+                   official_status = excluded.official_status",
             )
             .bind(id)
             .bind(set_id)
             .bind(md5)
-            .bind(b["ranked"].as_i64().unwrap_or(status::PENDING))
+            .bind(self.policy.status(b["ranked"].as_i64().unwrap_or(status::PENDING), f(&b["difficulty_rating"])))
             .bind(b["mode_int"].as_i64().unwrap_or(0))
             .bind(&artist)
             .bind(&title)
@@ -266,11 +337,32 @@ impl Beatmaps {
             .bind(f(&b["difficulty_rating"]))
             .bind(s(&b["last_updated"]))
             .bind(ts)
+            .bind(b["ranked"].as_i64().unwrap_or(status::PENDING))
             .execute(&mut *tx)
             .await?;
         }
         tx.commit().await?;
+        let mut set = set;
+        self.policy.apply_to_set(&mut set);
         Ok(Some(set))
+    }
+
+    /// Re-derives served statuses of every cached difficulty after `rank_all` or
+    /// its cap changed. Returns how many difficulties changed status.
+    pub async fn apply_rank_policy(&self) -> Result<u64> {
+        let rows: Vec<(i64, i64, f64, i64)> =
+            sqlx::query_as("SELECT id, official_status, stars, status FROM beatmaps").fetch_all(&self.db).await?;
+        let mut tx = self.db.begin().await?;
+        let mut changed = 0;
+        for (id, official, stars, current) in rows {
+            let served = self.policy.status(official, stars);
+            if served != current {
+                sqlx::query("UPDATE beatmaps SET status = ? WHERE id = ?").bind(served).bind(id).execute(&mut *tx).await?;
+                changed += 1;
+            }
+        }
+        tx.commit().await?;
+        Ok(changed)
     }
 
     /// Path to the verified `.osu` file for `map`, downloading it if needed.
@@ -317,16 +409,28 @@ impl Beatmaps {
         }
         let resp = self.http.get(url.clone()).send().await.with_context(|| format!("GET {url}"))?.error_for_status()?;
         let json: Value = resp.json().await?;
-        Ok(json.as_array().cloned().unwrap_or_default())
+        Ok(self.with_policy(json.as_array().cloned().unwrap_or_default()))
+    }
+
+    fn with_policy(&self, mut sets: Vec<Value>) -> Vec<Value> {
+        for set in &mut sets {
+            self.policy.apply_to_set(set);
+        }
+        sets
     }
 
     pub async fn search_lazer(&self, params: &[(String, String)], offset: i64, limit: i64) -> Result<Vec<Value>> {
+        // With `rank_all` any set can have a leaderboard, so that listing asks the
+        // mirror for every status; the caller filters on the served status.
+        let leaderboard = if self.policy.ranks_all() { None } else { Some("1,2,3,4") };
         let mut url = reqwest::Url::parse(&format!("{}/api/v2/search", self.mirror))?;
         {
             let mut query = url.query_pairs_mut();
             query.append_pair("offset", &offset.max(0).to_string()).append_pair("limit", &limit.to_string());
-            if !params.iter().any(|(key, _)| key == "s") {
-                query.append_pair("status", "1,2,3,4");
+            if !params.iter().any(|(key, _)| key == "s")
+                && let Some(status) = leaderboard
+            {
+                query.append_pair("status", status);
             }
             for (key, value) in params {
                 match key.as_str() {
@@ -344,7 +448,7 @@ impl Beatmaps {
                     }
                     "s" => {
                         let status = match value.as_str() {
-                            "leaderboard" => Some("1,2,3,4"),
+                            "leaderboard" => leaderboard,
                             "ranked" => Some("1"),
                             "approved" => Some("2"),
                             "qualified" => Some("3"),
@@ -364,7 +468,8 @@ impl Beatmaps {
         }
         normalise_search_query(&mut url);
         let response: Value = self.http.get(url).send().await?.error_for_status()?.json().await?;
-        response.as_array().cloned().ok_or_else(|| anyhow::anyhow!("Mirror returned a non-array search response"))
+        let sets = response.as_array().cloned().ok_or_else(|| anyhow::anyhow!("Mirror returned a non-array search response"))?;
+        Ok(self.with_policy(sets))
     }
 
     /// Stream archives through Shrine, avoiding client trusted-domain restrictions.
@@ -422,5 +527,49 @@ mod tests {
         url.query_pairs_mut().append_pair("q", "song + title").append_pair("status", "1,2,3,4");
         normalise_search_query(&mut url);
         assert_eq!(url.query(), Some("q=song%20%2B%20title&status=1,2,3,4"));
+    }
+
+    fn rank_all(cap: f64) -> RankPolicy {
+        RankPolicy::new(&BeatmapConfig { rank_all: true, rank_all_max_stars: cap, ..BeatmapConfig::default() })
+    }
+
+    #[test]
+    fn rank_all_ranks_up_to_the_cap_inclusive() {
+        let policy = rank_all(20.0);
+        assert_eq!(policy.status(-2, 20.0), status::RANKED);
+        assert_eq!(policy.status(status::LOVED, 7.5), status::RANKED);
+        assert_eq!(policy.status(-2, 20.01), -2);
+        assert_eq!(policy.status(status::LOVED, 25.0), status::LOVED);
+        // Official ranked/approved maps keep their status above the cap.
+        assert_eq!(policy.status(status::APPROVED, 30.0), status::APPROVED);
+        let off = RankPolicy::new(&BeatmapConfig::default());
+        assert_eq!(off.status(-2, 5.0), -2);
+    }
+
+    #[test]
+    fn rank_all_rewrites_set_json_per_difficulty() {
+        let mut set = json!({
+            "ranked": -2, "status": "graveyard", "ranked_date": null, "last_updated": "2020-01-01T00:00:00Z",
+            "beatmaps": [
+                {"id": 1, "ranked": -2, "status": "graveyard", "difficulty_rating": 6.1},
+                {"id": 2, "ranked": -2, "status": "graveyard", "difficulty_rating": 31.4}
+            ],
+            "converts": [
+                {"id": 1, "ranked": -2, "difficulty_rating": 25.0},
+                {"id": 2, "ranked": -2, "difficulty_rating": 4.0}
+            ]
+        });
+        rank_all(20.0).apply_to_set(&mut set);
+        assert_eq!((set["ranked"].as_i64(), set["ranked_date"].as_str()), (Some(1), Some("2020-01-01T00:00:00Z")));
+        assert_eq!(set["beatmaps"][0]["ranked"], 1);
+        assert_eq!(set["beatmaps"][1]["ranked"], -2);
+        // Converts follow their original difficulty, whatever their own rating.
+        assert_eq!((set["converts"][0]["ranked"].as_i64(), set["converts"][1]["ranked"].as_i64()), (Some(1), Some(-2)));
+
+        // A set whose difficulties are all over the cap stays as it is, even with easy converts.
+        let mut joke = json!({"ranked": -2, "beatmaps": [{"id": 3, "ranked": -2, "difficulty_rating": 25.8}],
+            "converts": [{"id": 3, "ranked": -2, "difficulty_rating": 3.0}]});
+        rank_all(20.0).apply_to_set(&mut joke);
+        assert_eq!((joke["ranked"].as_i64(), joke["converts"][0]["ranked"].as_i64()), (Some(-2), Some(-2)));
     }
 }

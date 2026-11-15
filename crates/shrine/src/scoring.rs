@@ -229,13 +229,26 @@ pub fn pp_table(path: &Path, mode: u8, mods: u32, accuracies: &[f64]) -> Result<
     Ok((stars, out))
 }
 
+/// [`recalculate_stats`] for every player and mode. Returns the number of players.
+pub async fn recalculate_all(db: &SqlitePool) -> Result<usize> {
+    let users: Vec<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE id != 1").fetch_all(db).await?;
+    for (id,) in &users {
+        for mode in 0..4 {
+            recalculate_stats(db, *id, mode).await?;
+        }
+    }
+    Ok(users.len())
+}
+
 /// Recomputes the derived statistics (pp, accuracy, ranked score, grades,
 /// max combo) of one user in one mode from their scores.
 pub async fn recalculate_stats(db: &SqlitePool, user_id: i64, mode: i64) -> Result<()> {
     // Best pp per beatmap across both clients; unranked mods are stored with pp = 0.
+    // The map must still have a pp-eligible status: turning `rank_all` off (or a
+    // map losing its status) takes its pp away again.
     let top: Vec<(f64, f64)> = sqlx::query_as(
-        "SELECT MAX(s.pp) AS pp, s.accuracy FROM scores s
-         WHERE s.user_id = ? AND s.mode = ? AND s.passed = 1 AND s.pp > 0 AND s.unranked = 0
+        "SELECT MAX(s.pp) AS pp, s.accuracy FROM scores s JOIN beatmaps b ON b.md5 = s.beatmap_md5
+         WHERE s.user_id = ? AND s.mode = ? AND s.passed = 1 AND s.pp > 0 AND s.unranked = 0 AND b.status IN (1, 2, 4)
          GROUP BY s.beatmap_md5 ORDER BY pp DESC LIMIT 1000",
     )
     .bind(user_id)

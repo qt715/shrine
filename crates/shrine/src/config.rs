@@ -137,6 +137,12 @@ pub struct BeatmapConfig {
     pub pp_for_loved: bool,
     /// Re-fetch metadata of maps that can still change status after this many seconds.
     pub unranked_refresh_secs: i64,
+    /// Treat every difficulty up to `rank_all_max_stars` as ranked (leaderboards
+    /// and pp), whatever its official status. Officially ranked and approved maps
+    /// stay ranked above the cap; everything else above it keeps its status.
+    pub rank_all: bool,
+    /// Nomod star rating cap for `rank_all`, inclusive.
+    pub rank_all_max_stars: f64,
 }
 
 impl Default for BeatmapConfig {
@@ -146,6 +152,8 @@ impl Default for BeatmapConfig {
             fallback_mirrors: vec!["https://api.nerinyan.moe".into(), "https://osu.direct".into()],
             pp_for_loved: false,
             unranked_refresh_secs: 24 * 3600,
+            rank_all: false,
+            rank_all_max_stars: 20.0,
         }
     }
 }

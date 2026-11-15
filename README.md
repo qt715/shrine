@@ -146,6 +146,7 @@ Chat bot commands (PM `Shrine` or use them in a channel): `!help`, `!roll`, `!st
 ## Scoring rules
 
 - Leaderboards and pp exist for ranked, approved, qualified and loved maps. pp is only awarded on ranked and approved maps, unless `pp_for_loved = true`.
+- `[beatmaps] rank_all = true` ranks every difficulty up to `rank_all_max_stars` (default 20.00, nomod, inclusive) whatever its official status: graveyard, WIP, pending, qualified and loved maps get leaderboards and pp in both clients, on the website and in lazer's default "has leaderboard" listing. Above the cap, maps keep their official status, so officially ranked maps stay ranked. Converts follow their original difficulty. The official status is kept separately, so turning `rank_all` off or changing the cap applies at the next start and takes the pp of those maps away again. Plays set before the switch on maps that weren't pp-eligible then aren't re-scored.
 - Relax, Autopilot, ScoreV2, Target, Cinema and non-allowlisted lazer mods are stored but unranked: they never appear on leaderboards or count towards statistics.
 - pp weighting follows osu!: best play per map, ×0.95 per position over the top 100, plus the bonus for the number of ranked plays.
 
