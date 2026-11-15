@@ -199,15 +199,8 @@ struct Play {
     combo: u32,
 }
 
-/// pp of a play on `map`, or 0 when the map has no `.osu` file available.
-async fn play_pp(app: &AppState, map: &Beatmap, play: Play) -> Result<f64> {
-    let path = match app.beatmaps.osu_file(map).await {
-        Ok(path) => path,
-        Err(e) => {
-            tracing::warn!("no .osu for beatmap {}: {e:#}; storing score without pp", map.id);
-            return Ok(0.0);
-        }
-    };
+/// pp of a play from its `.osu` file.
+async fn calculate_pp(path: std::path::PathBuf, play: Play) -> Result<f64> {
     let input = move || {
         scoring::calculate(
             &path,
@@ -257,7 +250,19 @@ pub async fn apply_custom_rate_rule(app: &AppState) -> Result<u64> {
                     },
                     combo: row.max_combo as u32,
                 };
-                play_pp(app, &map, play).await?
+                // Unlike a new submission, a stored play is left as it is when pp can't be
+                // calculated: storing 0pp with the new flag would stop later starts retrying.
+                let pp = match app.beatmaps.osu_file(&map).await {
+                    Ok(path) => calculate_pp(path, play).await,
+                    Err(e) => Err(e),
+                };
+                match pp {
+                    Ok(pp) => pp,
+                    Err(e) => {
+                        tracing::warn!(score = row.id, "can't calculate pp for custom-rate score, retrying at the next start: {e:#}");
+                        continue;
+                    }
+                }
             }
             _ => 0.0,
         };
@@ -279,7 +284,13 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
             hits: new.hits,
             combo: new.max_combo as u32,
         };
-        play_pp(app, map, play).await?
+        match app.beatmaps.osu_file(map).await {
+            Ok(path) => calculate_pp(path, play).await?,
+            Err(e) => {
+                tracing::warn!("no .osu for beatmap {}: {e:#}; storing score without pp", map.id);
+                0.0
+            }
+        }
     } else {
         0.0
     };
@@ -356,4 +367,89 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
     }
     let new_best = personal_best(&app.db, &map.md5, mode, new.client, new.user_id, None).await?;
     Ok(Submitted { id, pp, previous_best, new_best, stats_before, stats_after })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    use super::*;
+
+    fn osu_file() -> String {
+        let mut text = String::from(
+            "osu file format v14\n\n[General]\nMode: 0\n\n[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\n\
+             SliderMultiplier:1.4\nSliderTickRate:1\n\n[TimingPoints]\n0,300,4,2,0,100,1,0\n\n[HitObjects]\n",
+        );
+        for i in 0..40 {
+            text.push_str(&format!("{},192,{},1,0,0:0:0:0:\n", if i % 2 == 0 { 100 } else { 400 }, 1000 + i * 150));
+        }
+        text
+    }
+
+    #[tokio::test]
+    async fn custom_rate_backfill_retries_after_a_failed_osu_download() {
+        // A mirror whose first `.osu` download fails.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mirror = {
+            let calls = calls.clone();
+            axum::Router::new().route(
+                "/osu/{id}",
+                axum::routing::get(move || {
+                    let calls = calls.clone();
+                    async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            StatusCode::BAD_GATEWAY.into_response()
+                        } else {
+                            osu_file().into_response()
+                        }
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mirror).await });
+
+        let dir = std::env::temp_dir().join(format!("shrine-test-backfill-{}", std::process::id()));
+        let mut config = crate::config::Config::example();
+        config.data_dir = dir.clone();
+        config.beatmaps.mirror = format!("http://{addr}");
+        config.beatmaps.rank_custom_rates = true;
+        let app = crate::state::App::new(config).await.unwrap();
+        let md5 = crate::crypto::md5_hex(osu_file());
+        for (sql, bind_md5) in [
+            ("INSERT INTO users (id, username, username_safe, email, password_bcrypt, created_at, last_seen) VALUES (2, 'p', 'p', 'p@x', '*', 0, 0)", false),
+            (
+                "INSERT INTO beatmaps (id, set_id, md5, status, official_status, mode, artist, title, version, creator, filename, total_length,
+                    max_combo, bpm, cs, ar, od, hp, stars, last_update, fetched_at) VALUES (7, 7, ?, 1, 1, 0, '', '', '', '', '', 10, 40, 200, 4, 9, 8, 5, 3, '', unixepoch())",
+                true,
+            ),
+            (
+                "INSERT INTO scores (id, user_id, beatmap_id, beatmap_md5, mode, client, score, max_combo, n300, n100, n50, ngeki, nkatu, nmiss,
+                    mods, mods_json, statistics_json, accuracy, grade, perfect, passed, pp, unranked, created_at)
+                 VALUES (1, 2, 7, ?, 0, 'lazer', 1000000, 40, 40, 0, 0, 0, 0, 0, 64,
+                    '[{\"acronym\":\"DT\",\"settings\":{\"speed_change\":1.3}}]', '{\"great\":40}', 1.0, 'X', 1, 1, 0, 1, 0)",
+                true,
+            ),
+        ] {
+            let query = sqlx::query(sql);
+            let query = if bind_md5 { query.bind(&md5) } else { query };
+            query.execute(&app.db).await.unwrap();
+        }
+        let state =
+            async || sqlx::query_as::<_, (bool, f64)>("SELECT unranked, pp FROM scores WHERE id = 1").fetch_one(&app.db).await.unwrap();
+
+        // The download fails: the play must stay as it was, so the next start retries it.
+        assert_eq!(apply_custom_rate_rule(&app).await.unwrap(), 0);
+        assert_eq!(state().await, (true, 0.0));
+
+        assert_eq!(apply_custom_rate_rule(&app).await.unwrap(), 1);
+        let (unranked, pp) = state().await;
+        assert!(!unranked && pp > 0.0, "re-scored play: unranked={unranked} pp={pp}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
