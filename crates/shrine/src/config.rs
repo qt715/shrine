@@ -143,6 +143,9 @@ pub struct BeatmapConfig {
     pub rank_all: bool,
     /// Nomod star rating cap for `rank_all`, inclusive.
     pub rank_all_max_stars: f64,
+    /// Count lazer's DT/NC/HT/DC at custom speeds as ranked (osu! only ranks the
+    /// default rates). pp is calculated at the played rate.
+    pub rank_custom_rates: bool,
 }
 
 impl Default for BeatmapConfig {
@@ -154,6 +157,7 @@ impl Default for BeatmapConfig {
             unranked_refresh_secs: 24 * 3600,
             rank_all: false,
             rank_all_max_stars: 20.0,
+            rank_custom_rates: false,
         }
     }
 }

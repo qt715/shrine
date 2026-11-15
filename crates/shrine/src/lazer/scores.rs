@@ -178,7 +178,7 @@ async fn submit_inner(app: &AppState, user: &BearerUser, beatmap_id: i64, token:
         grade,
         perfect: false,
         passed: sub.passed,
-        unranked: !scoring::lazer_mods_ranked(&mods),
+        unranked: !scoring::lazer_mods_ranked(&mods, app.config.beatmaps.rank_custom_rates),
         client_version: "lazer".into(),
         checksum: None,
         started_at: Some(created_at),

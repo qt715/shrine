@@ -189,35 +189,97 @@ pub async fn replay_bytes(app: &AppState, score: &ScoreRow) -> Result<Option<Vec
     if score.client == STABLE { Ok(Some(crate::replay::build_osr(score, &data)?)) } else { Ok(Some(data)) }
 }
 
+/// An owned play to calculate pp for (sent to a blocking thread).
+struct Play {
+    mode: u8,
+    legacy_mods: u32,
+    mods_json: Option<serde_json::Value>,
+    statistics: Option<std::collections::HashMap<String, u32>>,
+    hits: Hits,
+    combo: u32,
+}
+
+/// pp of a play on `map`, or 0 when the map has no `.osu` file available.
+async fn play_pp(app: &AppState, map: &Beatmap, play: Play) -> Result<f64> {
+    let path = match app.beatmaps.osu_file(map).await {
+        Ok(path) => path,
+        Err(e) => {
+            tracing::warn!("no .osu for beatmap {}: {e:#}; storing score without pp", map.id);
+            return Ok(0.0);
+        }
+    };
+    let input = move || {
+        scoring::calculate(
+            &path,
+            &scoring::PpInput {
+                mode: play.mode,
+                legacy_mods: play.legacy_mods,
+                lazer_mods: play.mods_json.as_ref(),
+                lazer_statistics: play.statistics.as_ref(),
+                combo: play.combo,
+                hits: play.hits,
+                passed_objects: None,
+            },
+        )
+    };
+    Ok(tokio::task::spawn_blocking(input).await??.pp)
+}
+
+/// Re-applies `rank_custom_rates` to stored lazer scores with custom-rate mods:
+/// newly ranked ones get their pp calculated, newly unranked ones lose it.
+/// Returns how many scores changed.
+pub async fn apply_custom_rate_rule(app: &AppState) -> Result<u64> {
+    let rows: Vec<ScoreRow> =
+        sqlx::query_as(AssertSqlSafe(format!("{SELECT} WHERE s.client = '{LAZER}' AND s.mods_json LIKE '%speed_change%'")))
+            .fetch_all(&app.db)
+            .await?;
+    let mut changed = 0;
+    for row in rows {
+        let mods: serde_json::Value = row.mods_json.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
+        let unranked = !scoring::lazer_mods_ranked(&mods, app.config.beatmaps.rank_custom_rates);
+        if unranked == row.unranked {
+            continue;
+        }
+        let pp = match app.beatmaps.by_id(row.beatmap_id).await? {
+            Some(map) if !unranked && row.passed && map.md5 == row.beatmap_md5 && map.awards_pp(&app.config.beatmaps) => {
+                let play = Play {
+                    mode: row.mode as u8,
+                    legacy_mods: row.mods as u32,
+                    mods_json: Some(mods),
+                    statistics: row.statistics_json.as_deref().and_then(|j| serde_json::from_str(j).ok()),
+                    hits: Hits {
+                        n300: row.n300 as u32,
+                        n100: row.n100 as u32,
+                        n50: row.n50 as u32,
+                        ngeki: row.ngeki as u32,
+                        nkatu: row.nkatu as u32,
+                        nmiss: row.nmiss as u32,
+                    },
+                    combo: row.max_combo as u32,
+                };
+                play_pp(app, &map, play).await?
+            }
+            _ => 0.0,
+        };
+        sqlx::query("UPDATE scores SET unranked = ?, pp = ? WHERE id = ?").bind(unranked).bind(pp).bind(row.id).execute(&app.db).await?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
 /// Stores a score, its pp and replay, and updates statistics.
 pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option<&[u8]>) -> Result<Submitted> {
     let mode = new.mode;
     let pp = if new.passed && !new.unranked && map.awards_pp(&app.config.beatmaps) {
-        match app.beatmaps.osu_file(map).await {
-            Ok(path) => {
-                let (mods_json, stats, hits, combo, legacy) =
-                    (new.mods_json.clone(), new.statistics.clone(), new.hits, new.max_combo as u32, new.mods);
-                let input = move || {
-                    scoring::calculate(
-                        &path,
-                        &scoring::PpInput {
-                            mode,
-                            legacy_mods: legacy,
-                            lazer_mods: mods_json.as_ref(),
-                            lazer_statistics: stats.as_ref(),
-                            combo,
-                            hits,
-                            passed_objects: None,
-                        },
-                    )
-                };
-                tokio::task::spawn_blocking(input).await??.pp
-            }
-            Err(e) => {
-                tracing::warn!("no .osu for beatmap {}: {e:#}; storing score without pp", map.id);
-                0.0
-            }
-        }
+        let play = Play {
+            mode,
+            legacy_mods: new.mods,
+            mods_json: new.mods_json.clone(),
+            statistics: new.statistics.clone(),
+            hits: new.hits,
+            combo: new.max_combo as u32,
+        };
+        play_pp(app, map, play).await?
     } else {
         0.0
     };

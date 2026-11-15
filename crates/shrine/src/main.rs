@@ -128,10 +128,17 @@ async fn serve(config: Config) -> Result<()> {
         }))
     };
     signalr::multiplayer::close_orphaned_rooms(&app).await?;
+    // Statuses first: whether a re-ranked custom-rate score gets pp depends on them.
     let restatused = app.beatmaps.apply_rank_policy().await?;
-    if restatused > 0 {
+    let rescored = scores::apply_custom_rate_rule(&app).await?;
+    if restatused > 0 || rescored > 0 {
         let players = scoring::recalculate_all(&app.db, &app.config.beatmaps).await?;
-        tracing::info!(difficulties = restatused, players, "beatmap statuses follow the rank_all setting; statistics recalculated");
+        tracing::info!(
+            difficulties = restatused,
+            custom_rate_scores = rescored,
+            players,
+            "ranking settings applied; statistics recalculated"
+        );
     }
     tokio::spawn(bancho::reap_idle_sessions(app.clone()));
     tokio::spawn(lazer::session::reap(app.clone()));

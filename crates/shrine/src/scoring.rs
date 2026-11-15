@@ -39,12 +39,13 @@ pub const LAZER_RANKED_ACRONYMS: &[&str] = &[
     "7K", "8K", "9K", "10K",
 ];
 
-pub fn lazer_mods_ranked(list: &Value) -> bool {
+/// Whether a lazer mod list may count for leaderboards and pp. Rate mods count
+/// at their default rates, or at any rate with `rank_custom_rates`.
+pub fn lazer_mods_ranked(list: &Value, rank_custom_rates: bool) -> bool {
     list.as_array().into_iter().flatten().all(|m| {
         let acronym = m["acronym"].as_str().unwrap_or_default();
-        // Rate mods only count at their default rates.
         let custom_rate = m["settings"]["speed_change"].is_number();
-        LAZER_RANKED_ACRONYMS.contains(&acronym) && !custom_rate
+        LAZER_RANKED_ACRONYMS.contains(&acronym) && (rank_custom_rates || !custom_rate)
     })
 }
 
@@ -410,5 +411,17 @@ mod tests {
         let list: Value = serde_json::json!([{"acronym": "HD"}, {"acronym": "DT", "settings": {"speed_change": 1.3}}, {"acronym": "CL"}]);
         assert_eq!(legacy_bits(&list), mods::HIDDEN | mods::DOUBLE_TIME);
         assert_eq!(acronyms(mods::HIDDEN | mods::HARD_ROCK), vec!["HD", "HR"]);
+    }
+
+    #[test]
+    fn custom_rates_are_ranked_only_when_enabled() {
+        let custom = serde_json::json!([{"acronym": "DT", "settings": {"speed_change": 1.3}}]);
+        let default_rate = serde_json::json!([{"acronym": "DT"}]);
+        let relax = serde_json::json!([{"acronym": "RX"}, {"acronym": "HT", "settings": {"speed_change": 0.8}}]);
+        assert!(!lazer_mods_ranked(&custom, false));
+        assert!(lazer_mods_ranked(&custom, true));
+        assert!(lazer_mods_ranked(&default_rate, false));
+        // The option only lifts the rate restriction, not the mod allowlist.
+        assert!(!lazer_mods_ranked(&relax, true));
     }
 }
