@@ -9,6 +9,7 @@ use rosu_pp::{Beatmap as PpMap, Performance};
 use serde_json::Value;
 use sqlx::SqlitePool;
 
+use crate::config::BeatmapConfig;
 use crate::online::ModeStats;
 
 pub mod mods {
@@ -230,11 +231,11 @@ pub fn pp_table(path: &Path, mode: u8, mods: u32, accuracies: &[f64]) -> Result<
 }
 
 /// [`recalculate_stats`] for every player and mode. Returns the number of players.
-pub async fn recalculate_all(db: &SqlitePool) -> Result<usize> {
+pub async fn recalculate_all(db: &SqlitePool, config: &BeatmapConfig) -> Result<usize> {
     let users: Vec<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE id != 1").fetch_all(db).await?;
     for (id,) in &users {
         for mode in 0..4 {
-            recalculate_stats(db, *id, mode).await?;
+            recalculate_stats(db, config, *id, mode).await?;
         }
     }
     Ok(users.len())
@@ -242,17 +243,20 @@ pub async fn recalculate_all(db: &SqlitePool) -> Result<usize> {
 
 /// Recomputes the derived statistics (pp, accuracy, ranked score, grades,
 /// max combo) of one user in one mode from their scores.
-pub async fn recalculate_stats(db: &SqlitePool, user_id: i64, mode: i64) -> Result<()> {
+pub async fn recalculate_stats(db: &SqlitePool, config: &BeatmapConfig, user_id: i64, mode: i64) -> Result<()> {
     // Best pp per beatmap across both clients; unranked mods are stored with pp = 0.
-    // The map must still have a pp-eligible status: turning `rank_all` off (or a
-    // map losing its status) takes its pp away again.
+    // The map must still award pp now (the same rule as `Beatmap::awards_pp`):
+    // turning `rank_all` or `pp_for_loved` off, or a map losing its status, takes
+    // the pp stored for it away again.
     let top: Vec<(f64, f64)> = sqlx::query_as(
         "SELECT MAX(s.pp) AS pp, s.accuracy FROM scores s JOIN beatmaps b ON b.md5 = s.beatmap_md5
-         WHERE s.user_id = ? AND s.mode = ? AND s.passed = 1 AND s.pp > 0 AND s.unranked = 0 AND b.status IN (1, 2, 4)
+         WHERE s.user_id = ? AND s.mode = ? AND s.passed = 1 AND s.pp > 0 AND s.unranked = 0
+           AND (b.status IN (1, 2) OR (b.status = 4 AND ?))
          GROUP BY s.beatmap_md5 ORDER BY pp DESC LIMIT 1000",
     )
     .bind(user_id)
     .bind(mode)
+    .bind(config.pp_for_loved)
     .fetch_all(db)
     .await?;
     let weighted_pp: f64 = top.iter().take(100).enumerate().map(|(i, (pp, _))| pp * 0.95f64.powi(i as i32)).sum();
@@ -357,6 +361,35 @@ struct StatsRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pp_on_a_loved_map_follows_its_current_eligibility() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        for sql in [
+            "INSERT INTO users (id, username, username_safe, email, password_bcrypt, created_at, last_seen) VALUES (2, 'p', 'p', 'p@x', '*', 0, 0)",
+            "INSERT INTO user_stats (user_id, mode) VALUES (2, 0)",
+            // Officially loved, currently served as ranked by rank_all.
+            "INSERT INTO beatmaps (id, set_id, md5, status, official_status, mode, artist, title, version, creator, filename, total_length,
+                max_combo, bpm, cs, ar, od, hp, stars, last_update, fetched_at)
+             VALUES (1, 1, 'm', 1, 4, 0, '', '', '', '', '', 0, 0, 0, 0, 0, 0, 0, 5, '', 0)",
+            "INSERT INTO scores (user_id, beatmap_id, beatmap_md5, mode, client, score, max_combo, n300, n100, n50, ngeki, nkatu, nmiss,
+                mods, accuracy, grade, perfect, passed, pp, created_at)
+             VALUES (2, 1, 'm', 0, 'lazer', 1, 1, 1, 0, 0, 0, 0, 0, 0, 1.0, 'X', 1, 1, 100.0, 0)",
+        ] {
+            sqlx::query(sql).execute(&db).await.unwrap();
+        }
+        let pp = async |config: &BeatmapConfig| {
+            recalculate_stats(&db, config, 2, 0).await.unwrap();
+            sqlx::query_scalar::<_, f64>("SELECT pp FROM user_stats WHERE user_id = 2").fetch_one(&db).await.unwrap()
+        };
+        let loved_without_pp = BeatmapConfig::default();
+        assert!(pp(&loved_without_pp).await > 0.0);
+        // rank_all switched off: the map is loved again and loved maps don't award pp.
+        sqlx::query("UPDATE beatmaps SET status = official_status").execute(&db).await.unwrap();
+        assert_eq!(pp(&loved_without_pp).await, 0.0);
+        assert!(pp(&BeatmapConfig { pp_for_loved: true, ..BeatmapConfig::default() }).await > 0.0);
+    }
 
     #[test]
     fn osu_accuracy() {

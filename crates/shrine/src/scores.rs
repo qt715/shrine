@@ -282,7 +282,7 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
     .await?;
     app.beatmaps.add_play(map.id, new.passed).await?;
     if new.passed {
-        scoring::recalculate_stats(&app.db, new.user_id, i64::from(mode)).await?;
+        scoring::recalculate_stats(&app.db, &app.config.beatmaps, new.user_id, i64::from(mode)).await?;
     }
     let all_stats = crate::scoring::load_stats(&app.db, new.user_id).await?;
     let stats_after = all_stats[mode as usize].clone();

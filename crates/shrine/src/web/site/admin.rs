@@ -332,7 +332,7 @@ async fn action(
                 }
             }
             for mode in modes {
-                scoring::recalculate_stats(&app.db, id, mode).await?;
+                scoring::recalculate_stats(&app.db, &app.config.beatmaps, id, mode).await?;
             }
             disconnect(&app, id).await;
             return Ok(Redirect::to(&format!("/admin/users/{id}?saved=Scores%20wiped")).into_response());
