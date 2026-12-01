@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::Result;
 use rosu_mods::GameModsIntermode;
 use rosu_pp::{Beatmap as PpMap, Performance};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use crate::config::BeatmapConfig;
@@ -47,6 +47,125 @@ pub fn lazer_mods_ranked(list: &Value, rank_custom_rates: bool) -> bool {
         let custom_rate = m["settings"]["speed_change"].is_number();
         LAZER_RANKED_ACRONYMS.contains(&acronym) && (rank_custom_rates || !custom_rate)
     })
+}
+
+/// Whether a stable play stored with lazer mod settings (see [`merge_stable_mods`]) may count.
+/// The bitmask decides as for any stable play; Difficulty Adjust never counts (as in lazer),
+/// custom rates only with `rank_custom_rates`.
+pub fn stable_mods_ranked(bits: u32, list: &Value, rank_custom_rates: bool) -> bool {
+    bits & mods::UNRANKED == 0
+        && list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|m| m["acronym"] != "DA" && (rank_custom_rates || !m["settings"]["speed_change"].is_number()))
+}
+
+/// Merges the lazer mods osu-stable-qol-patcher sends with a stable play (the `lazer_mods`
+/// submission field) into the play's bitmask. Only what the bitmask can't express is taken
+/// from them: a DT/NC/HT `speed_change` (a custom or song-select practice rate) and Difficulty
+/// Adjust. Every other mod comes from the bitmask; one sent that the bitmask lacks is an error.
+/// Returns the bitmask to store (gaining DT or HT for a practice rate) and the play's lazer mod
+/// list, without Classic (see [`lazer_mod_list`]).
+pub fn merge_stable_mods(bits: u32, sent: &Value) -> Result<(u32, Value), String> {
+    let sent = sent.as_array().ok_or("lazer_mods isn't a JSON array")?;
+    let bitmask_acronyms = acronyms(bits & !mods::SPEED);
+    let mut rate: Option<(&str, Option<f64>)> = None;
+    let mut adjust: Option<&Value> = None;
+    for m in sent {
+        let acronym = m["acronym"].as_str().ok_or("a mod without an acronym")?;
+        let settings = &m["settings"];
+        match acronym {
+            "DT" | "NC" | "HT" => {
+                if rate.is_some() {
+                    return Err("more than one rate mod".into());
+                }
+                let speed = match &settings["speed_change"] {
+                    Value::Null => None,
+                    v => Some(v.as_f64().ok_or("speed_change isn't a number")?),
+                };
+                // lazer's own limits, so lazer shows and replays the play at its real rate.
+                let in_range = |s: f64| if acronym == "HT" { (0.5..1.0).contains(&s) } else { s > 1.0 && s <= 2.0 };
+                if let Some(s) = speed.filter(|&s| !in_range(s)) {
+                    return Err(format!("{acronym} speed_change {s} is outside lazer's range"));
+                }
+                rate = Some((acronym, speed));
+            }
+            "DA" => {
+                if adjust.is_some() {
+                    return Err("more than one DA".into());
+                }
+                if !(settings.is_null() || settings.is_object()) {
+                    return Err("DA settings aren't an object".into());
+                }
+                for key in ["circle_size", "approach_rate", "overall_difficulty", "drain_rate"] {
+                    let value = &settings[key];
+                    if !value.is_null() && !value.as_f64().is_some_and(|v| (-10.0..=11.0).contains(&v)) {
+                        return Err(format!("DA {key} {value} is outside lazer's range"));
+                    }
+                }
+                adjust = Some(settings);
+            }
+            // Every stable play counts as Classic; lazer_mod_list adds it.
+            "CL" => {}
+            other if bitmask_acronyms.iter().any(|a| a == other) => {}
+            other => return Err(format!("{other} isn't among the play's mods")),
+        }
+    }
+    if bits & (mods::DOUBLE_TIME | mods::NIGHTCORE) != 0 && bits & mods::HALF_TIME != 0 {
+        return Err("the bitmask has both DT and HT".into());
+    }
+    let stable_rate = if bits & mods::NIGHTCORE != 0 {
+        Some("NC")
+    } else if bits & mods::DOUBLE_TIME != 0 {
+        Some("DT")
+    } else if bits & mods::HALF_TIME != 0 {
+        Some("HT")
+    } else {
+        None
+    };
+    let rate_acronym = match (stable_rate, rate) {
+        (Some(played), Some((sent, _))) if (played == "HT") != (sent == "HT") => {
+            return Err(format!("{sent} contradicts the play's {played}"));
+        }
+        (Some(played), _) => Some(played),
+        (None, sent) => sent.map(|(a, _)| a),
+    };
+    let mut list: Vec<Value> = bitmask_acronyms.into_iter().map(|a| json!({ "acronym": a })).collect();
+    let mut bits = bits;
+    if let Some(acronym) = rate_acronym {
+        bits |= match acronym {
+            "NC" => mods::DOUBLE_TIME | mods::NIGHTCORE,
+            "DT" => mods::DOUBLE_TIME,
+            _ => mods::HALF_TIME,
+        };
+        // lazer omits a default speed; keeping it would make a plain 1.5x play look custom.
+        let default = if acronym == "HT" { 0.75 } else { 1.5 };
+        list.push(match rate.and_then(|(_, s)| s) {
+            Some(s) if (s - default).abs() > 1e-9 => json!({ "acronym": acronym, "settings": { "speed_change": s } }),
+            _ => json!({ "acronym": acronym }),
+        });
+    }
+    if let Some(settings) = adjust {
+        list.push(match settings {
+            Value::Object(s) if !s.is_empty() => json!({ "acronym": "DA", "settings": settings }),
+            _ => json!({ "acronym": "DA" }),
+        });
+    }
+    Ok((bits, Value::Array(list)))
+}
+
+/// A stored score's mods as lazer sees them: its lazer mod list, else the bitmask's acronyms.
+/// stable plays get Classic, as lazer gives them on import.
+pub fn lazer_mod_list(stable: bool, bits: u32, mods_json: Option<&str>) -> Value {
+    let mut list = match mods_json.and_then(|j| serde_json::from_str::<Value>(j).ok()) {
+        Some(Value::Array(list)) => list,
+        _ => acronyms(bits).into_iter().map(|a| json!({ "acronym": a })).collect(),
+    };
+    if stable && !list.iter().any(|m| m["acronym"] == "CL") {
+        list.push(json!({ "acronym": "CL" }));
+    }
+    Value::Array(list)
 }
 
 /// Hit counts in stable's naming. For lazer scores they are derived from the statistics.
@@ -112,6 +231,8 @@ pub struct PpInput<'a> {
     pub legacy_mods: u32,
     /// lazer `APIMod` list; when present it takes precedence over `legacy_mods`.
     pub lazer_mods: Option<&'a Value>,
+    /// Played on stable: scored by stable's rules, like lazer's Classic.
+    pub stable: bool,
     pub lazer_statistics: Option<&'a HashMap<String, u32>>,
     pub combo: u32,
     pub hits: Hits,
@@ -191,7 +312,7 @@ pub fn calculate(path: &Path, input: &PpInput) -> Result<PpResult> {
             if let Some(v) = s.hp {
                 perf = perf.hp(v, false);
             }
-            let classic = list.as_array().is_some_and(|l| l.iter().any(|m| m["acronym"] == "CL"));
+            let classic = input.stable || list.as_array().is_some_and(|l| l.iter().any(|m| m["acronym"] == "CL"));
             perf = perf.lazer(!classic);
         }
         None => perf = perf.mods(input.legacy_mods).lazer(false),
@@ -423,5 +544,59 @@ mod tests {
         assert!(lazer_mods_ranked(&default_rate, false));
         // The option only lifts the rate restriction, not the mod allowlist.
         assert!(!lazer_mods_ranked(&relax, true));
+    }
+
+    #[test]
+    fn stable_plays_take_rate_and_difficulty_adjust_from_lazer_mods() {
+        let sent = json!([{"acronym": "DT", "settings": {"speed_change": 1.18}}, {"acronym": "HD"}, {"acronym": "DA", "settings": {"overall_difficulty": 6.6}}]);
+        let (bits, list) = merge_stable_mods(mods::HIDDEN | mods::DOUBLE_TIME, &sent).unwrap();
+        assert_eq!(bits, mods::HIDDEN | mods::DOUBLE_TIME);
+        assert_eq!(
+            list,
+            json!([{"acronym": "HD"}, {"acronym": "DT", "settings": {"speed_change": 1.18}}, {"acronym": "DA", "settings": {"overall_difficulty": 6.6}}])
+        );
+        // Difficulty Adjust never counts, whatever the rate rule.
+        assert!(!stable_mods_ranked(bits, &list, true));
+
+        // A practice rate without a rate mod: the stored bitmask gains HT, so leaderboards don't show it as nomod.
+        let (bits, list) = merge_stable_mods(0, &json!([{"acronym": "HT", "settings": {"speed_change": 0.8}}])).unwrap();
+        assert_eq!(bits, mods::HALF_TIME);
+        assert!(!stable_mods_ranked(bits, &list, false));
+        assert!(stable_mods_ranked(bits, &list, true));
+
+        // A 1.5x practice rate is an ordinary DT play.
+        let (bits, list) = merge_stable_mods(0, &json!([{"acronym": "DT", "settings": {"speed_change": 1.5}}])).unwrap();
+        assert_eq!((bits, &list), (mods::DOUBLE_TIME, &json!([{"acronym": "DT"}])));
+        assert!(stable_mods_ranked(bits, &list, false));
+
+        // The bitmask names the rate mod (NC stays NC); the sent mods only carry its speed.
+        let (_, list) =
+            merge_stable_mods(mods::DOUBLE_TIME | mods::NIGHTCORE, &json!([{"acronym": "DT", "settings": {"speed_change": 1.2}}])).unwrap();
+        assert_eq!(list, json!([{"acronym": "NC", "settings": {"speed_change": 1.2}}]));
+        // Relax stays unranked as on any stable play.
+        let (bits, list) = merge_stable_mods(mods::RELAX, &json!([{"acronym": "DT", "settings": {"speed_change": 1.2}}])).unwrap();
+        assert!(!stable_mods_ranked(bits, &list, true));
+    }
+
+    #[test]
+    fn stable_lazer_mods_contradicting_the_bitmask_are_refused() {
+        let refused = |bits: u32, sent: Value| merge_stable_mods(bits, &sent).is_err();
+        assert!(refused(mods::DOUBLE_TIME, json!([{"acronym": "HT", "settings": {"speed_change": 0.8}}])));
+        assert!(refused(0, json!([{"acronym": "HR"}, {"acronym": "DT", "settings": {"speed_change": 1.2}}])));
+        assert!(refused(0, json!([{"acronym": "DT", "settings": {"speed_change": 2.5}}])));
+        assert!(refused(0, json!([{"acronym": "DT", "settings": {"speed_change": 1.2}}, {"acronym": "NC"}])));
+        assert!(refused(0, json!([{"acronym": "DA", "settings": {"approach_rate": 12}}])));
+        assert!(refused(0, json!({"acronym": "DT"})));
+    }
+
+    #[test]
+    fn lazer_sees_stable_plays_with_classic() {
+        let stored = r#"[{"acronym":"DT","settings":{"speed_change":1.18}}]"#;
+        assert_eq!(
+            lazer_mod_list(true, mods::DOUBLE_TIME, Some(stored)),
+            json!([{"acronym": "DT", "settings": {"speed_change": 1.18}}, {"acronym": "CL"}])
+        );
+        assert_eq!(lazer_mod_list(true, mods::HIDDEN, None), json!([{"acronym": "HD"}, {"acronym": "CL"}]));
+        assert_eq!(lazer_mod_list(false, mods::DOUBLE_TIME, Some(stored)), json!([{"acronym": "DT", "settings": {"speed_change": 1.18}}]));
     }
 }

@@ -192,6 +192,7 @@ pub async fn replay_bytes(app: &AppState, score: &ScoreRow) -> Result<Option<Vec
 /// An owned play to calculate pp for (sent to a blocking thread).
 struct Play {
     mode: u8,
+    stable: bool,
     legacy_mods: u32,
     mods_json: Option<serde_json::Value>,
     statistics: Option<std::collections::HashMap<String, u32>>,
@@ -208,6 +209,7 @@ async fn calculate_pp(path: std::path::PathBuf, play: Play) -> Result<f64> {
                 mode: play.mode,
                 legacy_mods: play.legacy_mods,
                 lazer_mods: play.mods_json.as_ref(),
+                stable: play.stable,
                 lazer_statistics: play.statistics.as_ref(),
                 combo: play.combo,
                 hits: play.hits,
@@ -218,18 +220,22 @@ async fn calculate_pp(path: std::path::PathBuf, play: Play) -> Result<f64> {
     Ok(tokio::task::spawn_blocking(input).await??.pp)
 }
 
-/// Re-applies `rank_custom_rates` to stored lazer scores with custom-rate mods:
-/// newly ranked ones get their pp calculated, newly unranked ones lose it.
-/// Returns how many scores changed.
+/// Re-applies `rank_custom_rates` to stored custom-rate plays (lazer's, and stable's sent
+/// through osu-stable-qol-patcher): newly ranked ones get their pp calculated, newly
+/// unranked ones lose it. Returns how many scores changed.
 pub async fn apply_custom_rate_rule(app: &AppState) -> Result<u64> {
     let rows: Vec<ScoreRow> =
-        sqlx::query_as(AssertSqlSafe(format!("{SELECT} WHERE s.client = '{LAZER}' AND s.mods_json LIKE '%speed_change%'")))
-            .fetch_all(&app.db)
-            .await?;
+        sqlx::query_as(AssertSqlSafe(format!("{SELECT} WHERE s.mods_json LIKE '%speed_change%'"))).fetch_all(&app.db).await?;
     let mut changed = 0;
     for row in rows {
         let mods: serde_json::Value = row.mods_json.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
-        let unranked = !scoring::lazer_mods_ranked(&mods, app.config.beatmaps.rank_custom_rates);
+        let stable = row.client == STABLE;
+        let rank_custom_rates = app.config.beatmaps.rank_custom_rates;
+        let unranked = if stable {
+            !scoring::stable_mods_ranked(row.mods as u32, &mods, rank_custom_rates)
+        } else {
+            !scoring::lazer_mods_ranked(&mods, rank_custom_rates)
+        };
         if unranked == row.unranked {
             continue;
         }
@@ -237,6 +243,7 @@ pub async fn apply_custom_rate_rule(app: &AppState) -> Result<u64> {
             Some(map) if !unranked && row.passed && map.md5 == row.beatmap_md5 && map.awards_pp(&app.config.beatmaps) => {
                 let play = Play {
                     mode: row.mode as u8,
+                    stable,
                     legacy_mods: row.mods as u32,
                     mods_json: Some(mods),
                     statistics: row.statistics_json.as_deref().and_then(|j| serde_json::from_str(j).ok()),
@@ -278,6 +285,7 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
     let pp = if new.passed && !new.unranked && map.awards_pp(&app.config.beatmaps) {
         let play = Play {
             mode,
+            stable: new.client == STABLE,
             legacy_mods: new.mods,
             mods_json: new.mods_json.clone(),
             statistics: new.statistics.clone(),

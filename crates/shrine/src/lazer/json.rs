@@ -177,7 +177,7 @@ pub fn beatmap_with_set(set: &Value, beatmap_id: i64) -> Option<Value> {
     Some(map)
 }
 
-fn legacy_statistics(s: &ScoreRow) -> HashMap<&'static str, i64> {
+pub(crate) fn legacy_statistics(s: &ScoreRow) -> HashMap<&'static str, i64> {
     let mut stats = HashMap::new();
     let mut put = |k: &'static str, v: i64| {
         if v > 0 {
@@ -219,16 +219,7 @@ fn legacy_statistics(s: &ScoreRow) -> HashMap<&'static str, i64> {
 pub fn score(app: &AppState, s: &ScoreRow) -> Value {
     let parse = |v: &Option<String>| v.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok());
     let is_lazer = s.client == crate::scores::LAZER;
-    let mods = match parse(&s.mods_json) {
-        Some(m) => m,
-        None => {
-            let mut list: Vec<Value> = scoring::acronyms(s.mods as u32).into_iter().map(|a| json!({"acronym": a})).collect();
-            if !is_lazer {
-                list.push(json!({"acronym": "CL"}));
-            }
-            Value::Array(list)
-        }
-    };
+    let mods = scoring::lazer_mod_list(!is_lazer, s.mods as u32, s.mods_json.as_deref());
     let statistics = parse(&s.statistics_json).unwrap_or_else(|| json!(legacy_statistics(s)));
     let maximum_statistics = parse(&s.max_statistics_json).unwrap_or_else(|| json!({}));
     let mut v = json!({

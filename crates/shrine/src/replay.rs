@@ -73,18 +73,22 @@ pub fn compress_frames(frames: &[Frame], time_offset: f64) -> Result<Vec<u8>> {
     compress(&text)
 }
 
-/// `LegacyReplaySoloScoreInfo` for a lazer score: carries the real mods (with
-/// settings), statistics and rank that the legacy header can't express.
+/// `LegacyReplaySoloScoreInfo`: carries the real mods (with settings), statistics and rank
+/// that the legacy header can't express.
 fn lazer_score_info(score: &ScoreRow) -> serde_json::Value {
     let parse = |v: &Option<String>| v.as_deref().and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok());
     let nonzero = |v: Option<serde_json::Value>| match v {
         Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map.into_iter().filter(|(_, n)| n.as_i64() != Some(0)).collect()),
         _ => serde_json::json!({}),
     };
+    let stable = score.client == crate::scores::STABLE;
+    // The block replaces the header's counts, so stable plays bring theirs along.
+    let statistics =
+        parse(&score.statistics_json).or_else(|| stable.then(|| serde_json::json!(crate::lazer::json::legacy_statistics(score))));
     serde_json::json!({
         "online_id": score.id,
-        "mods": parse(&score.mods_json).unwrap_or_else(|| serde_json::json!([])),
-        "statistics": nonzero(parse(&score.statistics_json)),
+        "mods": crate::scoring::lazer_mod_list(stable, score.mods as u32, score.mods_json.as_deref()),
+        "statistics": nonzero(statistics),
         "maximum_statistics": nonzero(parse(&score.max_statistics_json)),
         "client_version": "",
         "rank": score.grade,
@@ -96,11 +100,15 @@ fn lazer_score_info(score: &ScoreRow) -> serde_json::Value {
 /// Builds a full `.osr` from a stored score and its compressed frame stream.
 pub fn build_osr(score: &ScoreRow, compressed_frames: &[u8]) -> Result<Vec<u8>> {
     let lazer = score.client == crate::scores::LAZER;
+    // stable plays with lazer mod settings (a custom rate or Difficulty Adjust) need the
+    // score info block too, or lazer would replay them at the bitmask's rate. lazer then
+    // shows their stable score as it is instead of converting it.
+    let score_info = lazer || score.mods_json.is_some();
     let mut w = Writer::new();
     let ticks = EPOCH_TICKS + score.created_at * 10_000_000;
     let replay_md5 = crate::crypto::md5_hex(format!("{}{}{}", score.id, score.beatmap_md5, score.username));
     w.u8(score.mode as u8)
-        .i32(if lazer { LAZER_REPLAY_VERSION } else { STABLE_REPLAY_VERSION })
+        .i32(if score_info { LAZER_REPLAY_VERSION } else { STABLE_REPLAY_VERSION })
         .string(&score.beatmap_md5)
         .string(&score.username)
         .string(&replay_md5)
@@ -118,12 +126,11 @@ pub fn build_osr(score: &ScoreRow, compressed_frames: &[u8]) -> Result<Vec<u8>> 
         .i64(ticks)
         .i32(compressed_frames.len() as i32)
         .bytes(compressed_frames);
-    if lazer {
-        // lazer-native scores have no legacy online id; theirs lives in the score info block.
+    // lazer-native scores have no legacy online id; theirs lives in the score info block.
+    w.i64(if lazer { -1 } else { score.id });
+    if score_info {
         let info = compress(&lazer_score_info(score).to_string())?;
-        w.i64(-1).i32(info.len() as i32).bytes(&info);
-    } else {
-        w.i64(score.id);
+        w.i32(info.len() as i32).bytes(&info);
     }
     Ok(w.into_bytes())
 }
@@ -241,11 +248,24 @@ mod tests {
     }
 
     #[test]
-    fn stable_replays_stay_legacy() {
+    fn plain_stable_replays_stay_legacy() {
         let frames = compress_frames(&[], 0.0).unwrap();
-        let (version, online_id, info) = read_tail(&build_osr(&score(crate::scores::STABLE), &frames).unwrap());
+        let plain = ScoreRow { mods_json: None, statistics_json: None, max_statistics_json: None, ..score(crate::scores::STABLE) };
+        let (version, online_id, info) = read_tail(&build_osr(&plain, &frames).unwrap());
         assert!(version < 30_000_000);
         assert_eq!(online_id, 7);
         assert!(info.is_none());
+    }
+
+    #[test]
+    fn stable_replays_at_a_custom_rate_carry_it_with_classic_and_their_counts() {
+        let frames = compress_frames(&[], 0.0).unwrap();
+        let custom = ScoreRow { statistics_json: None, max_statistics_json: None, ..score(crate::scores::STABLE) };
+        let (version, online_id, info) = read_tail(&build_osr(&custom, &frames).unwrap());
+        assert!(version >= 30_000_001, "lazer ignores the score info block below this");
+        assert_eq!(online_id, 7);
+        let info = info.unwrap();
+        assert_eq!(info["mods"], serde_json::json!([{"acronym": "DT", "settings": {"speed_change": 1.3}}, {"acronym": "CL"}]));
+        assert_eq!(info["statistics"], serde_json::json!({"great": 180, "ok": 10}));
     }
 }

@@ -6,7 +6,7 @@ mod api;
 pub mod auth;
 pub mod chat;
 mod content;
-mod json;
+pub(crate) mod json;
 pub mod presence;
 pub mod rooms;
 pub mod scores;

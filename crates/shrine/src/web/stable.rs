@@ -16,7 +16,7 @@ use super::form::FormFields;
 use crate::beatmaps::Beatmap;
 use crate::crypto::{Rijndael256, score_key};
 use crate::scores::{self, NewScore, STABLE, Scope};
-use crate::scoring::{Hits, mods};
+use crate::scoring::{self, Hits, mods};
 use crate::state::AppState;
 use crate::users::User;
 
@@ -218,7 +218,21 @@ async fn submit_score_inner(app: &AppState, form: &FormFields) -> anyhow::Result
         tracing::info!(user = %user.username, "duplicate score submission ignored");
         return Ok("error: no".into());
     }
-    let unranked = s.mods & mods::UNRANKED != 0;
+    // osu-stable-qol-patcher sends the rate and Difficulty Adjust that the bitmask can't express.
+    let (bits, mods_json) = match form.text("lazer_mods") {
+        None => (s.mods, None),
+        Some(sent) => match serde_json::from_str(sent).map_err(|e| e.to_string()).and_then(|v| scoring::merge_stable_mods(s.mods, &v)) {
+            Ok((bits, list)) => (bits, Some(list)),
+            Err(e) => {
+                tracing::warn!(user = %user.username, "refused stable score with lazer_mods {sent:?}: {e}");
+                return Ok("error: no".into());
+            }
+        },
+    };
+    let unranked = match &mods_json {
+        Some(list) => !scoring::stable_mods_ranked(bits, list, app.config.beatmaps.rank_custom_rates),
+        None => bits & mods::UNRANKED != 0,
+    };
     let playtime = if s.passed { map.total_length } else { form.text("ft").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) / 1000 };
     let replay = form.file("score").filter(|r| s.passed && !r.is_empty());
     let new = NewScore {
@@ -228,8 +242,8 @@ async fn submit_score_inner(app: &AppState, form: &FormFields) -> anyhow::Result
         score: s.score,
         max_combo: s.max_combo,
         hits: s.hits,
-        mods: s.mods,
-        mods_json: None,
+        mods: bits,
+        mods_json,
         statistics: None,
         max_statistics: None,
         accuracy: s.hits.accuracy(s.mode),
@@ -528,5 +542,87 @@ mod tests {
         assert_eq!(s.hits, Hits { n300: 100, n100: 2, n50: 0, ngeki: 30, nkatu: 1, nmiss: 0 });
         assert_eq!(s.mods, 72);
         assert!(s.passed && !s.perfect);
+    }
+
+    #[tokio::test]
+    async fn stable_submissions_record_the_lazer_mods_rate() {
+        let mut osu = String::from(
+            "osu file format v14\n\n[General]\nMode: 0\n\n[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\n\
+             SliderMultiplier:1.4\nSliderTickRate:1\n\n[TimingPoints]\n0,300,4,2,0,100,1,0\n\n[HitObjects]\n",
+        );
+        for i in 0..40 {
+            osu.push_str(&format!("{},192,{},1,0,0:0:0:0:\n", if i % 2 == 0 { 100 } else { 400 }, 1000 + i * 150));
+        }
+        let md5 = crate::crypto::md5_hex(&osu);
+        let mirror = Router::new().route("/osu/{id}", get(move || async move { osu }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mirror).await });
+
+        let dir = std::env::temp_dir().join(format!("shrine-test-stable-rates-{}", std::process::id()));
+        let mut config = crate::config::Config::example();
+        config.data_dir = dir.clone();
+        config.beatmaps.mirror = format!("http://{addr}");
+        config.beatmaps.rank_custom_rates = true;
+        let app = crate::state::App::new(config).await.unwrap();
+        crate::users::create(&app.db, "Sylvia", "s@x", "password1", "DE").await.unwrap();
+        sqlx::query(
+            "INSERT INTO beatmaps (id, set_id, md5, status, official_status, mode, artist, title, version, creator, filename, total_length,
+                max_combo, bpm, cs, ar, od, hp, stars, last_update, fetched_at) VALUES (7, 7, ?, 1, 1, 0, '', '', '', '', '', 10, 40, 200, 4, 9, 8, 5, 3, '', unixepoch())",
+        )
+        .bind(&md5)
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+        let submit = async |checksum: &str, bits: u32, lazer_mods: Option<&str>| {
+            let data = format!("{md5}:Sylvia:{checksum}:40:0:0:0:0:0:1000000:40:True:X:{bits}:True:0:251113120000:20250107");
+            let iv = [3u8; 32];
+            let cipher = Rijndael256::new(&score_key("20250107").unwrap());
+            let mut fields = vec![
+                ("score", B64.encode(cipher.encrypt_cbc(&iv, data.as_bytes()))),
+                ("iv", B64.encode(iv)),
+                ("osuver", "20250107".to_owned()),
+                ("pass", crate::crypto::md5_hex("password1")),
+            ];
+            fields.extend(lazer_mods.map(|m| ("lazer_mods", m.to_owned())));
+            let form = FormFields {
+                fields: fields
+                    .into_iter()
+                    .map(|(name, value)| super::super::form::Field { name: name.into(), filename: None, data: value.into() })
+                    .collect(),
+            };
+            let response = submit_score_inner(&app, &form).await.unwrap();
+            let row: Option<(i64, Option<String>, bool, f64)> =
+                sqlx::query_as("SELECT mods, mods_json, unranked, pp FROM scores WHERE checksum = ?")
+                    .bind(checksum)
+                    .fetch_optional(&app.db)
+                    .await
+                    .unwrap();
+            (response, row)
+        };
+
+        let (_, plain) = submit("a", mods::DOUBLE_TIME, None).await;
+        let (_, custom) = submit("b", mods::DOUBLE_TIME, Some(r#"[{"acronym":"DT","settings":{"speed_change":1.2}}]"#)).await;
+        let (plain, custom) = (plain.unwrap(), custom.unwrap());
+        assert_eq!(custom.1.as_deref(), Some(r#"[{"acronym":"DT","settings":{"speed_change":1.2}}]"#));
+        assert!(!custom.2, "custom rates count with rank_custom_rates");
+        assert!(custom.3 > 0.0 && custom.3 < plain.3, "1.2x pp {} must be below 1.5x pp {}", custom.3, plain.3);
+
+        // A practice rate is stored as the rate mod it amounts to; Difficulty Adjust is unranked.
+        let (_, practice) = submit(
+            "c",
+            0,
+            Some(r#"[{"acronym":"HT","settings":{"speed_change":0.8}},{"acronym":"DA","settings":{"overall_difficulty":6.6}}]"#),
+        )
+        .await;
+        let practice = practice.unwrap();
+        assert_eq!(practice.0, i64::from(mods::HALF_TIME));
+        assert!(practice.2 && practice.3 == 0.0);
+
+        // Sent mods contradicting the bitmask refuse the play instead of storing a wrong one.
+        let (response, refused) = submit("d", mods::DOUBLE_TIME, Some(r#"[{"acronym":"HT","settings":{"speed_change":0.8}}]"#)).await;
+        assert_eq!((response.as_str(), refused), ("error: no", None));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
