@@ -31,6 +31,16 @@ impl App {
         let http = reqwest::Client::builder()
             // Not "private": catboy.best answers 403 to every User-Agent containing that word.
             .user_agent(concat!("shrine/", env!("CARGO_PKG_VERSION"), " (self-hosted osu! server)"))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.url().host_str().is_some_and(avoided_host) {
+                    let message = format!("refusing redirect to {}", attempt.url());
+                    attempt.error(message)
+                } else if attempt.previous().len() >= 10 {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
         let online = Online::new();
@@ -49,6 +59,13 @@ impl App {
             lazer: crate::lazer::LazerState::default(),
         }))
     }
+}
+
+/// Hosts Shrine never contacts, even through a redirect or the image proxy (owner's choice):
+/// osu.ppy.sh and osu.direct with its subdomains.
+pub fn avoided_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "osu.ppy.sh" || host == "osu.direct" || host.ends_with(".osu.direct")
 }
 
 pub async fn open_db(config: &Config) -> Result<SqlitePool> {

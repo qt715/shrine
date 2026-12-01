@@ -65,6 +65,7 @@ async fn fetch(raw: &str) -> anyhow::Result<(String, Bytes)> {
             "Invalid media URL"
         );
         let host = url.host_str().ok_or_else(|| anyhow::anyhow!("Missing host"))?;
+        anyhow::ensure!(!crate::state::avoided_host(host), "Media host is avoided");
         let port = url.port_or_known_default().ok_or_else(|| anyhow::anyhow!("Missing port"))?;
         let addresses: Vec<_> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port)).await?.collect();
         anyhow::ensure!(!addresses.is_empty() && addresses.iter().all(|a| public_ip(a.ip())), "Non-public media address");
@@ -110,6 +111,16 @@ mod tests {
         }
         for ip in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
             assert!(public_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn avoided_hosts_are_never_fetched() {
+        for host in ["osu.ppy.sh", "OSU.PPY.SH.", "osu.direct", "api.osu.direct"] {
+            assert!(crate::state::avoided_host(host), "{host}");
+        }
+        for host in ["assets.ppy.sh", "catboy.best", "notosu.direct"] {
+            assert!(!crate::state::avoided_host(host), "{host}");
         }
     }
 }

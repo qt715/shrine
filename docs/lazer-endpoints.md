@@ -25,8 +25,8 @@ Source: `/home/user/gh/osu/osu.Game`, commit `8b7b8da`; inspected API request su
 | `GetBeatmapSetRequest` | `Type == BeatmapSetLookupType.SetId ? $@"beatmapsets/{ID}" : $@"beatmapsets/lookup?beatmap_id={ID}"` | Local (existing) |
 | `GetBeatmapsRequest` | `"beatmaps/?ids[]=" + string.Join("&ids[]=", BeatmapIds)` | Local (existing) |
 | `GetBlocksRequest` | `@"blocks"` | Local (existing) |
-| `GetChangelogBuildRequest` | `$@"changelog/{name}/{version}"` | Cached anonymous public-page JSON (API v2 rejects anonymous access) |
-| `GetChangelogRequest` | `@"changelog"` | Cached anonymous public-page JSON (API v2 rejects anonymous access) |
+| `GetChangelogBuildRequest` | `$@"changelog/{name}/{version}"` | Empty placeholder: the changelog exists only on osu.ppy.sh, which Shrine doesn't contact |
+| `GetChangelogRequest` | `@"changelog"` | Empty placeholder: the changelog exists only on osu.ppy.sh, which Shrine doesn't contact |
 | `GetChannelRequest` | `$"chat/channels/{channelId}"` | Local (existing) |
 | `GetCommentsRequest` | `"comments"` | Local collection; no upstream OAuth or imported official account data |
 | `GetFriendsRequest` | `@"friends"` | Local (existing) |
@@ -34,7 +34,7 @@ Source: `/home/user/gh/osu/osu.Game`, commit `8b7b8da`; inspected API request su
 | `GetMeRequest` | `$@"me/{Ruleset?.ShortName}"` | Local (existing) |
 | `GetMessagesRequest` | `$@"chat/channels/{Channel.Id}/messages"` | Local (existing) |
 | `GetMyFavouriteBeatmapSetsRequest` | `@"me/beatmapset-favourites"` | Local (existing) |
-| `GetNewsRequest` | `"news"` | Cached anonymous public-page JSON (API v2 rejects anonymous access) |
+| `GetNewsRequest` | `"news"` | Empty placeholder: news exists only on osu.ppy.sh, which Shrine doesn't contact |
 | `GetNotificationsRequest` | `@"notifications"` | Local (existing) |
 | `GetScoresRequest` | `$@"beatmaps/{beatmapInfo.OnlineID}/scores"` | Local (existing) |
 | `GetSeasonalBackgroundsRequest` | `@"seasonal-backgrounds"` | Local collection; no upstream OAuth or imported official account data |
@@ -84,11 +84,11 @@ Source: `/home/user/gh/osu/osu.Game`, commit `8b7b8da`; inspected API request su
 
 ## Anonymous upstream checks
 
-On 2026-11-13, curl to official API v2 `news`, `news/{slug}`, `wiki/en/Main_page`, `changelog`, `changelog/lazer/2026.1005.0`, `seasonal-backgrounds`, `spotlights`, `tags`, and `comments?commentable_type=beatmapset&commentable_id=1` all returned HTTP 403 without credentials. Shrine therefore never relies on anonymous API access. Public news/changelog pages expose their real JSON payloads, and the official osu-wiki GitHub repository serves wiki markdown anonymously. Those responses are cached for five minutes (bounded at 256 entries). Official comments, spotlight competitions, and taxonomy votes are not conflated with Shrine users.
+On 2026-11-13, curl to official API v2 `news`, `news/{slug}`, `wiki/en/Main_page`, `changelog`, `changelog/lazer/2026.1005.0`, `seasonal-backgrounds`, `spotlights`, `tags`, and `comments?commentable_type=beatmapset&commentable_id=1` all returned HTTP 403 without credentials. Shrine therefore never relies on anonymous API access. Since 2026-12-01 Shrine sends no requests to osu.ppy.sh (or osu.direct) at all, so news and changelog are empty. Its shared HTTP client refuses redirects to those hosts, and so does the lazer image proxy. Wiki markdown and its images come from the official osu-wiki GitHub repository. Responses are cached for five minutes (bounded at 256 entries). Official comments, spotlight competitions, and taxonomy votes are not conflated with Shrine users.
 
 ## Downloads and search
 
-Both stable `/d/{id}[n]` and lazer `beatmapsets/{id}/download?noVideo=1` stream through Shrine. `[beatmaps].mirror` is tried first, followed by `fallback_mirrors` (default nerinyan then osu.direct). Each archive request has a five-minute timeout; JSON/HTML mirror errors are not forwarded as archives. A stream already started cannot transparently retry a truncated response.
+Both stable `/d/{id}[n]` and lazer `beatmapsets/{id}/download?noVideo=1` stream through Shrine. `[beatmaps].mirror` is tried first, followed by `fallback_mirrors`: URL templates with `{id}` and optional `{no_video}`, by default nerinyan, beatconnect.io and sayobot. Each archive request has a five-minute timeout; JSON/HTML mirror errors are not forwarded as archives. A stream already started cannot transparently retry a truncated response. mirror.hinamizawa.ai is a metadata fallback only: its `/d/{id}` answers with JSON pointing at osu.direct.
 
 Search maps category to Mino status (`leaderboard`: `1,2,3,4`; `pending`: `-1,0`), mode to `mode`, genre/language to their mirror names. Mino requires literal commas in status lists, not `%2C`; spaces are encoded as `%20`. Shrine applies local played/rank/favourite filtering, NSFW, genre/language, video/storyboard and leaderboard membership after mirror retrieval. Favourites search uses the local favourite set. Cursor offset is non-negative and advances by 50 upstream rows. Mino currently ignores `sort` and `c=featured_artists` (verified identical result IDs), so global sort parity and FA-only filtering are not claimed; the client's default FA toggle does not break first search. There are no Shrine-owned map submissions, kudosu events, spotlight competitions or tag taxonomy.
 

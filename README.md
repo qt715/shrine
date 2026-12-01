@@ -109,7 +109,7 @@ lazer notes:
 - **Cross-client spectating:** stable and lazer use different replay frame formats, so spectating works stable↔stable and lazer↔lazer only.
 
 Non-room lazer endpoints and upstream restrictions are documented in [the endpoint inventory](docs/lazer-endpoints.md).
-`[beatmaps].fallback_mirrors` lists archive mirrors after `mirror` (defaults: nerinyan, osu.direct). `[beatmaps].metadata_mirrors` lists mirrors with the same `/api/v2/{b,s,md5}` JSON, tried for beatmap metadata and `.osu` files when `mirror` fails (default: osu.direct). A 404 from the first mirror that answers is final. Search has no fallback, because its query grammar is catboy's.
+`[beatmaps].fallback_mirrors` lists archive mirrors tried after `mirror`, as URL templates with `{id}` and optional `{no_video}` (defaults: nerinyan, beatconnect.io, sayobot). `[beatmaps].metadata_mirrors` lists mirrors with the same `/api/v2/{b,s,md5}` JSON, tried for beatmap metadata and `.osu` files when `mirror` fails (default: mirror.hinamizawa.ai). A 404 from the first mirror that answers is final. Search has no fallback, because its query grammar is catboy's. Shrine never contacts osu.ppy.sh or osu.direct, not even through redirects or the lazer image proxy; lazer's news and changelog are therefore empty.
 
 ## Website
 

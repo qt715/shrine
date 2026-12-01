@@ -131,7 +131,8 @@ pub struct BeatmapConfig {
     /// Mirror exposing osu!api v2 shaped `/api/v2/{b,s,md5}/..`, `/osu/{id}`,
     /// `/d/{set}` and `/api/v2/search` (catboy.best / Mino compatible).
     pub mirror: String,
-    /// Archive mirrors tried after the primary mirror, in order.
+    /// Archive mirrors tried after the primary mirror, in order: URL templates with `{id}` (the
+    /// set) and optionally `{no_video}` (`1` or `0`), or catboy-compatible base URLs.
     pub fallback_mirrors: Vec<String>,
     /// Mirrors with the same `/api/v2/{b,s,md5}/..` JSON, tried in order for beatmap metadata
     /// and `.osu` files when `mirror` fails (not when it answers 404).
@@ -155,8 +156,12 @@ impl Default for BeatmapConfig {
     fn default() -> Self {
         Self {
             mirror: "https://catboy.best".into(),
-            fallback_mirrors: vec!["https://api.nerinyan.moe".into(), "https://osu.direct".into()],
-            metadata_mirrors: vec!["https://osu.direct".into()],
+            fallback_mirrors: vec![
+                "https://api.nerinyan.moe/d/{id}?noVideo={no_video}".into(),
+                "https://beatconnect.io/b/{id}".into(),
+                "https://dl.sayobot.cn/beatmaps/download/full/{id}".into(),
+            ],
+            metadata_mirrors: vec!["https://mirror.hinamizawa.ai".into()],
             pp_for_loved: false,
             unranked_refresh_secs: 24 * 3600,
             rank_all: false,

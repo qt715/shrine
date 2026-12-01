@@ -265,7 +265,7 @@ async fn public(State(app): State<AppState>, OriginalUri(uri): OriginalUri) -> R
         return Json(value.clone()).into_response();
     }
     let path = uri.path().trim_start_matches("/api/v2/");
-    let result = public_content(&app, path, uri.query()).await;
+    let result = public_content(&app, path).await;
     match result {
         Ok(value) => {
             let mut c = cache.lock().unwrap();
@@ -295,8 +295,8 @@ fn unavailable_content(path: &str) -> Value {
     }
     json!({"layout":"page","locale":"en","markdown":"This public content is temporarily unavailable. Please try again later.","path":path.trim_start_matches("wiki/"),"title":"Temporarily unavailable","subtitle":null,"tags":[]})
 }
-async fn public_content(app: &AppState, path: &str, query: Option<&str>) -> anyhow::Result<Value> {
-    // API v2 rejects anonymous requests; public pages expose the same data without OAuth.
+async fn public_content(app: &AppState, path: &str) -> anyhow::Result<Value> {
+    // Wiki articles come from the osu-wiki repository, not osu.ppy.sh.
     if path.starts_with("wiki/") {
         let mut parts = path.splitn(3, '/');
         parts.next();
@@ -315,46 +315,19 @@ async fn public_content(app: &AppState, path: &str, query: Option<&str>) -> anyh
             json!({"layout":"page","locale":locale,"markdown":markdown,"path":article,"title":article.rsplit('/').next().unwrap_or(article).replace('_'," "),"subtitle":null,"tags":[]}),
         );
     }
-    let (page, script) = if path == "news" || path.starts_with("news/") {
-        (format!("home/{path}"), None)
-    } else if path == "changelog" || path.starts_with("changelog/") {
-        (format!("home/{path}"), Some(if path == "changelog" { "json-index" } else { "json-build" }))
-    } else {
-        return Ok(match path {
-            "comments" => {
-                json!({"commentable_meta":[],"comments":[],"included_comments":[],"pinned_comments":[],"user_votes":[],"users":[],"has_more":false,"has_more_id":null,"total":0,"top_level_count":0,"user_follow":false})
-            }
-            "seasonal-backgrounds" => json!({"ends_at":"2099-01-01T00:00:00Z","backgrounds":[]}),
-            "spotlights" => json!({"spotlights":[]}),
-            "tags" => json!({"tags":[]}),
-            _ => anyhow::bail!("Unsupported public content"),
-        });
-    };
-    let mut url = reqwest::Url::parse(&format!("https://osu.ppy.sh/{page}"))?;
-    url.set_query(query);
-    let html = app.beatmaps.http.get(url).send().await?.error_for_status()?.text().await?;
-    if let Some(script) = script {
-        return script_json(&html, script);
+    // News and changelog exist only as osu.ppy.sh pages, which Shrine doesn't contact.
+    if path == "news" || path.starts_with("news/") || path == "changelog" || path.starts_with("changelog/") {
+        return Ok(unavailable_content(path));
     }
-    let marker = "data-props=\"";
-    for segment in html.split(marker).skip(1) {
-        if let Some(raw) = segment.split('"').next() {
-            let decoded =
-                raw.replace("&quot;", "\"").replace("&#039;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
-            if let Ok(v) = serde_json::from_str::<Value>(&decoded)
-                && let Some(data) = v.get("data")
-            {
-                return Ok(data.clone());
-            }
+    Ok(match path {
+        "comments" => {
+            json!({"commentable_meta":[],"comments":[],"included_comments":[],"pinned_comments":[],"user_votes":[],"users":[],"has_more":false,"has_more_id":null,"total":0,"top_level_count":0,"user_follow":false})
         }
-    }
-    anyhow::bail!("Public page data not found")
-}
-fn script_json(html: &str, id: &str) -> anyhow::Result<Value> {
-    let marker = format!("id=\"{id}\"");
-    let after = html.split_once(&marker).ok_or_else(|| anyhow::anyhow!("Missing {id}"))?.1;
-    let raw = after.split_once('>').and_then(|(_, s)| s.split_once("</script>")).ok_or_else(|| anyhow::anyhow!("Malformed script"))?.0;
-    Ok(serde_json::from_str(raw.trim())?)
+        "seasonal-backgrounds" => json!({"ends_at":"2099-01-01T00:00:00Z","backgrounds":[]}),
+        "spotlights" => json!({"spotlights":[]}),
+        "tags" => json!({"tags":[]}),
+        _ => anyhow::bail!("Unsupported public content"),
+    })
 }
 
 async fn pin(State(app): State<AppState>, user: BearerUser, Path(id): Path<i64>) -> Response {
@@ -487,7 +460,10 @@ pub(super) async fn favourite_search(app: &AppState, user: i32, query: &str, off
         .into_response()
 }
 
+/// Article markdown with front matter stripped and relative images pointing at the osu-wiki
+/// repository (osu.ppy.sh serves the same files, but Shrine doesn't send requests there).
 fn wiki_markdown(source: &str, article: &str) -> String {
+    const REPOSITORY: &str = "https://raw.githubusercontent.com/ppy/osu-wiki/master/";
     let source = source.strip_prefix("---\n").and_then(|s| s.split_once("\n---").map(|(_, body)| body.trim_start())).unwrap_or(source);
     let mut out = String::with_capacity(source.len());
     let mut remaining = source;
@@ -495,12 +471,15 @@ fn wiki_markdown(source: &str, article: &str) -> String {
         let Some(open) = remaining[start..].find("](").map(|n| start + n + 2) else { break };
         let tail = &remaining[open..];
         let end = tail.find(|c: char| c == ')' || c.is_whitespace()).unwrap_or(tail.len());
-        let url = &tail[..end];
+        let mut url = &tail[..end];
         out.push_str(&remaining[..open]);
-        if url.starts_with('/') && !url.starts_with("//") {
-            out.push_str("https://osu.ppy.sh");
-        } else if !url.contains(':') && !url.starts_with("//") {
-            out.push_str("https://osu.ppy.sh/wiki/");
+        if let Some(path) = url.strip_prefix("/wiki/") {
+            out.push_str(REPOSITORY);
+            out.push_str("wiki/");
+            url = path;
+        } else if !url.contains(':') && !url.starts_with('/') {
+            out.push_str(REPOSITORY);
+            out.push_str("wiki/");
             out.push_str(article);
             out.push('/');
         }
@@ -514,18 +493,11 @@ fn wiki_markdown(source: &str, article: &str) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn extracts_script_payload_without_executing_html() {
-        assert_eq!(
-            script_json("<script id=\"json-build\" type=\"application/json\">{\"id\":42}</script>", "json-build").unwrap(),
-            json!({"id":42})
-        );
-        assert!(script_json("<script id=\"other\">{}</script>", "json-build").is_err());
-    }
-    #[test]
-    fn resolves_relative_wiki_images_and_strips_front_matter() {
+    fn resolves_relative_wiki_images_against_the_repository_and_strips_front_matter() {
         assert_eq!(
             wiki_markdown("---\nlayout: page\n---\n![x](img/a.png) ![y](/wiki/shared.png) ![z](https://i.ppy.sh/a.png)", "Gameplay"),
-            "![x](https://osu.ppy.sh/wiki/Gameplay/img/a.png) ![y](https://osu.ppy.sh/wiki/shared.png) ![z](https://i.ppy.sh/a.png)"
+            "![x](https://raw.githubusercontent.com/ppy/osu-wiki/master/wiki/Gameplay/img/a.png) \
+             ![y](https://raw.githubusercontent.com/ppy/osu-wiki/master/wiki/shared.png) ![z](https://i.ppy.sh/a.png)"
         );
     }
 }

@@ -510,12 +510,7 @@ impl Beatmaps {
     pub async fn download(&self, set_id: i64, no_video: bool, fallbacks: &[String]) -> axum::response::Response {
         use axum::response::IntoResponse;
         for mirror in std::iter::once(&self.mirror).chain(fallbacks) {
-            let base = mirror.trim_end_matches('/');
-            let url = if base.contains("nerinyan") {
-                format!("{base}/d/{set_id}?noVideo={}", u8::from(no_video))
-            } else {
-                format!("{base}/d/{set_id}{}", if no_video { "n" } else { "" })
-            };
+            let url = archive_url(mirror, set_id, no_video);
             match self.http.get(&url).timeout(Duration::from_secs(300)).send().await {
                 Ok(response)
                     if response.status().is_success()
@@ -538,6 +533,16 @@ impl Beatmaps {
             }
         }
         (axum::http::StatusCode::BAD_GATEWAY, "No archive mirror is currently available.").into_response()
+    }
+}
+
+/// Archive URL from a `fallback_mirrors` template (`{id}`, optional `{no_video}` as 1/0), or from a
+/// catboy-compatible base URL (`/d/{id}`, with an `n` suffix for no video).
+fn archive_url(mirror: &str, set_id: i64, no_video: bool) -> String {
+    if mirror.contains("{id}") {
+        mirror.replace("{id}", &set_id.to_string()).replace("{no_video}", if no_video { "1" } else { "0" })
+    } else {
+        format!("{}/d/{set_id}{}", mirror.trim_end_matches('/'), if no_video { "n" } else { "" })
     }
 }
 
@@ -644,5 +649,13 @@ mod tests {
         let path = beatmaps.osu_file(&map).await.unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), osu);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn archive_urls_follow_templates_or_catboy_bases() {
+        assert_eq!(archive_url("https://api.nerinyan.moe/d/{id}?noVideo={no_video}", 5, true), "https://api.nerinyan.moe/d/5?noVideo=1");
+        assert_eq!(archive_url("https://beatconnect.io/b/{id}", 5, true), "https://beatconnect.io/b/5");
+        assert_eq!(archive_url("https://catboy.best/", 5, true), "https://catboy.best/d/5n");
+        assert_eq!(archive_url("https://catboy.best", 5, false), "https://catboy.best/d/5");
     }
 }
