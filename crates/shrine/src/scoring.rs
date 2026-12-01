@@ -67,7 +67,7 @@ pub fn stable_mods_ranked(bits: u32, list: &Value, rank_custom_rates: bool) -> b
 /// Adjust. Every other mod comes from the bitmask; one sent that the bitmask lacks is an error.
 /// Returns the bitmask to store (gaining DT or HT for a practice rate) and the play's lazer mod
 /// list, without Classic (see [`lazer_mod_list`]).
-pub fn merge_stable_mods(bits: u32, sent: &Value) -> Result<(u32, Value), String> {
+pub fn merge_stable_mods(mode: u8, bits: u32, sent: &Value) -> Result<(u32, Value), String> {
     let sent = sent.as_array().ok_or("lazer_mods isn't a JSON array")?;
     let bitmask_acronyms = acronyms(bits & !mods::SPEED);
     let mut rate: Option<(&str, Option<f64>)> = None;
@@ -99,8 +99,10 @@ pub fn merge_stable_mods(bits: u32, sent: &Value) -> Result<(u32, Value), String
                     return Err("DA settings aren't an object".into());
                 }
                 for key in ["circle_size", "approach_rate", "overall_difficulty", "drain_rate"] {
+                    // lazer's extended limits; mania's OD goes further (ManiaModDifficultyAdjust).
+                    let range = if mode == 3 && key == "overall_difficulty" { -15.0..=15.0 } else { -10.0..=11.0 };
                     let value = &settings[key];
-                    if !value.is_null() && !value.as_f64().is_some_and(|v| (-10.0..=11.0).contains(&v)) {
+                    if !value.is_null() && !value.as_f64().is_some_and(|v| range.contains(&v)) {
                         return Err(format!("DA {key} {value} is outside lazer's range"));
                     }
                 }
@@ -549,7 +551,7 @@ mod tests {
     #[test]
     fn stable_plays_take_rate_and_difficulty_adjust_from_lazer_mods() {
         let sent = json!([{"acronym": "DT", "settings": {"speed_change": 1.18}}, {"acronym": "HD"}, {"acronym": "DA", "settings": {"overall_difficulty": 6.6}}]);
-        let (bits, list) = merge_stable_mods(mods::HIDDEN | mods::DOUBLE_TIME, &sent).unwrap();
+        let (bits, list) = merge_stable_mods(0, mods::HIDDEN | mods::DOUBLE_TIME, &sent).unwrap();
         assert_eq!(bits, mods::HIDDEN | mods::DOUBLE_TIME);
         assert_eq!(
             list,
@@ -559,34 +561,41 @@ mod tests {
         assert!(!stable_mods_ranked(bits, &list, true));
 
         // A practice rate without a rate mod: the stored bitmask gains HT, so leaderboards don't show it as nomod.
-        let (bits, list) = merge_stable_mods(0, &json!([{"acronym": "HT", "settings": {"speed_change": 0.8}}])).unwrap();
+        let (bits, list) = merge_stable_mods(0, 0, &json!([{"acronym": "HT", "settings": {"speed_change": 0.8}}])).unwrap();
         assert_eq!(bits, mods::HALF_TIME);
         assert!(!stable_mods_ranked(bits, &list, false));
         assert!(stable_mods_ranked(bits, &list, true));
 
         // A 1.5x practice rate is an ordinary DT play.
-        let (bits, list) = merge_stable_mods(0, &json!([{"acronym": "DT", "settings": {"speed_change": 1.5}}])).unwrap();
+        let (bits, list) = merge_stable_mods(0, 0, &json!([{"acronym": "DT", "settings": {"speed_change": 1.5}}])).unwrap();
         assert_eq!((bits, &list), (mods::DOUBLE_TIME, &json!([{"acronym": "DT"}])));
         assert!(stable_mods_ranked(bits, &list, false));
 
         // The bitmask names the rate mod (NC stays NC); the sent mods only carry its speed.
         let (_, list) =
-            merge_stable_mods(mods::DOUBLE_TIME | mods::NIGHTCORE, &json!([{"acronym": "DT", "settings": {"speed_change": 1.2}}])).unwrap();
+            merge_stable_mods(0, mods::DOUBLE_TIME | mods::NIGHTCORE, &json!([{"acronym": "DT", "settings": {"speed_change": 1.2}}]))
+                .unwrap();
         assert_eq!(list, json!([{"acronym": "NC", "settings": {"speed_change": 1.2}}]));
         // Relax stays unranked as on any stable play.
-        let (bits, list) = merge_stable_mods(mods::RELAX, &json!([{"acronym": "DT", "settings": {"speed_change": 1.2}}])).unwrap();
+        let (bits, list) = merge_stable_mods(0, mods::RELAX, &json!([{"acronym": "DT", "settings": {"speed_change": 1.2}}])).unwrap();
         assert!(!stable_mods_ranked(bits, &list, true));
     }
 
     #[test]
     fn stable_lazer_mods_contradicting_the_bitmask_are_refused() {
-        let refused = |bits: u32, sent: Value| merge_stable_mods(bits, &sent).is_err();
-        assert!(refused(mods::DOUBLE_TIME, json!([{"acronym": "HT", "settings": {"speed_change": 0.8}}])));
-        assert!(refused(0, json!([{"acronym": "HR"}, {"acronym": "DT", "settings": {"speed_change": 1.2}}])));
-        assert!(refused(0, json!([{"acronym": "DT", "settings": {"speed_change": 2.5}}])));
-        assert!(refused(0, json!([{"acronym": "DT", "settings": {"speed_change": 1.2}}, {"acronym": "NC"}])));
-        assert!(refused(0, json!([{"acronym": "DA", "settings": {"approach_rate": 12}}])));
-        assert!(refused(0, json!({"acronym": "DT"})));
+        let refused = |mode: u8, bits: u32, sent: Value| merge_stable_mods(mode, bits, &sent).is_err();
+        assert!(refused(0, mods::DOUBLE_TIME, json!([{"acronym": "HT", "settings": {"speed_change": 0.8}}])));
+        assert!(refused(0, 0, json!([{"acronym": "HR"}, {"acronym": "DT", "settings": {"speed_change": 1.2}}])));
+        assert!(refused(0, 0, json!([{"acronym": "DT", "settings": {"speed_change": 2.5}}])));
+        assert!(refused(0, 0, json!([{"acronym": "DT", "settings": {"speed_change": 1.2}}, {"acronym": "NC"}])));
+        assert!(refused(0, 0, json!([{"acronym": "DA", "settings": {"approach_rate": 12}}])));
+        // Only mania's OD reaches lazer's ±15.
+        assert!(refused(0, 0, json!([{"acronym": "DA", "settings": {"overall_difficulty": 15}}])));
+        assert!(!refused(3, 0, json!([{"acronym": "DA", "settings": {"overall_difficulty": 15}}])));
+        assert!(!refused(3, 0, json!([{"acronym": "DA", "settings": {"overall_difficulty": -15}}])));
+        assert!(refused(3, 0, json!([{"acronym": "DA", "settings": {"overall_difficulty": 15.5}}])));
+        assert!(refused(3, 0, json!([{"acronym": "DA", "settings": {"drain_rate": 15}}])));
+        assert!(refused(0, 0, json!({"acronym": "DT"})));
     }
 
     #[test]

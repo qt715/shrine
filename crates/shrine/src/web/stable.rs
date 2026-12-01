@@ -221,13 +221,15 @@ async fn submit_score_inner(app: &AppState, form: &FormFields) -> anyhow::Result
     // osu-stable-qol-patcher sends the rate and Difficulty Adjust that the bitmask can't express.
     let (bits, mods_json) = match form.text("lazer_mods") {
         None => (s.mods, None),
-        Some(sent) => match serde_json::from_str(sent).map_err(|e| e.to_string()).and_then(|v| scoring::merge_stable_mods(s.mods, &v)) {
-            Ok((bits, list)) => (bits, Some(list)),
-            Err(e) => {
-                tracing::warn!(user = %user.username, "refused stable score with lazer_mods {sent:?}: {e}");
-                return Ok("error: no".into());
+        Some(sent) => {
+            match serde_json::from_str(sent).map_err(|e| e.to_string()).and_then(|v| scoring::merge_stable_mods(s.mode, s.mods, &v)) {
+                Ok((bits, list)) => (bits, Some(list)),
+                Err(e) => {
+                    tracing::warn!(user = %user.username, "refused stable score with lazer_mods {sent:?}: {e}");
+                    return Ok("error: no".into());
+                }
             }
-        },
+        }
     };
     let unranked = match &mods_json {
         Some(list) => !scoring::stable_mods_ranked(bits, list, app.config.beatmaps.rank_custom_rates),
