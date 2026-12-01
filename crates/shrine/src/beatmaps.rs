@@ -143,6 +143,8 @@ pub struct Beatmaps {
     db: SqlitePool,
     pub http: reqwest::Client,
     pub mirror: String,
+    /// `mirror`, then `[beatmaps] metadata_mirrors`: tried in order for metadata and `.osu` files.
+    metadata_mirrors: Vec<String>,
     osu_dir: PathBuf,
     refresh_secs: i64,
     /// Lookups that recently 404'd, to avoid hammering the mirror from song select.
@@ -160,6 +162,10 @@ impl Beatmaps {
             db,
             http,
             mirror: config.beatmaps.mirror.trim_end_matches('/').to_owned(),
+            metadata_mirrors: std::iter::once(&config.beatmaps.mirror)
+                .chain(&config.beatmaps.metadata_mirrors)
+                .map(|m| m.trim_end_matches('/').to_owned())
+                .collect(),
             osu_dir: config.data_path("osu"),
             refresh_secs: config.beatmaps.unranked_refresh_secs,
             missing: DashMap::new(),
@@ -259,8 +265,24 @@ impl Beatmaps {
         }
     }
 
+    /// Asks each metadata mirror in turn until one answers. A 404 from the first that answers
+    /// is final, so song-select misses don't fan out to every mirror.
     async fn get_json(&self, path: &str) -> Result<Option<Value>> {
-        let url = format!("{}/{path}", self.mirror);
+        let mut last_error = None;
+        for base in &self.metadata_mirrors {
+            match self.get_json_from(base, path).await {
+                Ok(found) => return Ok(found),
+                Err(e) => {
+                    tracing::warn!("beatmap mirror failed: {e:#}");
+                    last_error = Some(e);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no beatmap mirror configured")))
+    }
+
+    async fn get_json_from(&self, base: &str, path: &str) -> Result<Option<Value>> {
+        let url = format!("{base}/{path}");
         let resp = self.http.get(&url).send().await.with_context(|| format!("GET {url}"))?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -373,16 +395,28 @@ impl Beatmaps {
         {
             return Ok(path);
         }
-        let url = format!("{}/osu/{}", self.mirror, map.id);
-        let resp = self.http.get(&url).send().await.with_context(|| format!("GET {url}"))?.error_for_status()?;
-        let data = resp.bytes().await?;
-        if md5_hex(&data) != map.md5 {
-            bail!("mirror returned a .osu for beatmap {} that does not match md5 {}", map.id, map.md5);
+        // catboy serves `/osu/{id}`, osu.direct `/api/osu/{id}`; the md5 check makes a wrong file harmless.
+        let mut last_error = None;
+        for base in &self.metadata_mirrors {
+            for route in ["osu", "api/osu"] {
+                let url = format!("{base}/{route}/{}", map.id);
+                let data = match self.http.get(&url).send().await.and_then(reqwest::Response::error_for_status) {
+                    Ok(resp) => resp.bytes().await.with_context(|| format!("GET {url}")),
+                    Err(e) => Err(anyhow::Error::new(e).context(format!("GET {url}"))),
+                };
+                match data {
+                    Ok(data) if md5_hex(&data) == map.md5 => {
+                        let tmp = path.with_extension("osu.tmp");
+                        tokio::fs::write(&tmp, &data).await?;
+                        tokio::fs::rename(&tmp, &path).await?;
+                        return Ok(path);
+                    }
+                    Ok(_) => last_error = Some(anyhow::anyhow!("{url} returned a .osu that does not match md5 {}", map.md5)),
+                    Err(e) => last_error = Some(e),
+                }
+            }
         }
-        let tmp = path.with_extension("osu.tmp");
-        tokio::fs::write(&tmp, &data).await?;
-        tokio::fs::rename(&tmp, &path).await?;
-        Ok(path)
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no beatmap mirror configured")))
     }
 
     pub async fn add_play(&self, map_id: i64, passed: bool) -> Result<()> {
@@ -571,5 +605,44 @@ mod tests {
             "converts": [{"id": 3, "ranked": -2, "difficulty_rating": 3.0}]});
         rank_all(20.0).apply_to_set(&mut joke);
         assert_eq!((joke["ranked"].as_i64(), joke["converts"][0]["ranked"].as_i64()), (Some(-2), Some(-2)));
+    }
+
+    #[tokio::test]
+    async fn metadata_and_osu_files_fall_back_when_the_mirror_refuses() {
+        use axum::routing::get;
+        let serve = async |router: axum::Router| {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, router).await });
+            format!("http://{addr}")
+        };
+        let osu = "osu file format v14\n\n[Metadata]\nTitle:t\n";
+        let md5 = md5_hex(osu);
+        let set = json!({"id": 5, "artist": "a", "title": "t", "creator": "c", "ranked": 1,
+            "beatmaps": [{"id": 9, "beatmapset_id": 5, "checksum": md5, "mode_int": 0, "version": "v", "ranked": 1, "difficulty_rating": 3.0}]});
+        let refusing = serve(axum::Router::new().fallback(|| async { axum::http::StatusCode::FORBIDDEN })).await;
+        let fallback = serve(
+            axum::Router::new()
+                .route("/api/v2/md5/{md5}", get(|| async { axum::Json(json!({"id": 9, "beatmapset_id": 5})) }))
+                .route("/api/v2/s/{id}", get(move || async move { axum::Json(set) }))
+                .route("/api/osu/{id}", get(move || async move { osu })),
+        )
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("shrine-test-mirror-fallback-{}", std::process::id()));
+        let mut config = crate::config::Config::example();
+        config.data_dir = dir.clone();
+        config.beatmaps.mirror = refusing;
+        config.beatmaps.metadata_mirrors = vec![fallback];
+        std::fs::create_dir_all(config.data_path("osu")).unwrap();
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let beatmaps = Beatmaps::new(db, reqwest::Client::new(), &config);
+
+        let map = beatmaps.by_md5(&md5).await.unwrap().expect("found through the fallback mirror");
+        assert_eq!((map.id, map.set_id), (9, 5));
+        let path = beatmaps.osu_file(&map).await.unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), osu);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

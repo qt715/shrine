@@ -29,7 +29,8 @@ impl App {
         }
         let db = open_db(&config).await?;
         let http = reqwest::Client::builder()
-            .user_agent(concat!("shrine/", env!("CARGO_PKG_VERSION"), " (private osu! server)"))
+            // Not "private": catboy.best answers 403 to every User-Agent containing that word.
+            .user_agent(concat!("shrine/", env!("CARGO_PKG_VERSION"), " (self-hosted osu! server)"))
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
         let online = Online::new();
