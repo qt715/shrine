@@ -213,7 +213,7 @@ async fn user_command(config: Config, cmd: UserCommand) -> Result<()> {
             let password = password_arg(password)?;
             users::validate_password(&password).map_err(anyhow::Error::msg)?;
             let hash = crypto::hash_password_md5(&crypto::md5_hex(&password))?;
-            sqlx::query("UPDATE users SET password_bcrypt = ? WHERE id = ?").bind(hash).bind(user.id).execute(&db).await?;
+            sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash).bind(user.id).execute(&db).await?;
             sqlx::query("DELETE FROM oauth_tokens WHERE user_id = ?").bind(user.id).execute(&db).await?;
             println!("password changed for {}", user.username);
         }

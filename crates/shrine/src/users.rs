@@ -24,7 +24,7 @@ pub struct User {
     pub username: String,
     pub username_safe: String,
     pub email: String,
-    pub password_bcrypt: String,
+    pub password_hash: String,
     pub country: String,
     pub privileges: i64,
     pub silence_end: i64,
@@ -103,7 +103,7 @@ pub async fn create(db: &SqlitePool, username: &str, email: &str, password_plain
     let hash = crypto::hash_password_md5(&crypto::md5_hex(password_plain))?;
     let now = chrono::Utc::now().timestamp();
     let id = sqlx::query(
-        "INSERT INTO users (username, username_safe, email, password_bcrypt, country, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO users (username, username_safe, email, password_hash, country, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(username.trim())
     .bind(safe_name(username))
@@ -121,8 +121,8 @@ pub async fn create(db: &SqlitePool, username: &str, email: &str, password_plain
     Ok(id)
 }
 
-/// Caches successful bcrypt checks: stable re-sends the password md5 with
-/// most web requests and bcrypt is deliberately slow.
+/// Caches successful password checks: stable re-sends the password md5 with
+/// most web requests and Argon2id is deliberately slow.
 #[derive(Default)]
 pub struct AuthCache {
     verified: DashMap<i64, (String, String)>,
@@ -132,25 +132,68 @@ impl AuthCache {
     pub async fn verify(&self, user: &User, password_md5: &str) -> bool {
         let md5 = password_md5.to_ascii_lowercase();
         if let Some(entry) = self.verified.get(&user.id)
-            && entry.0 == user.password_bcrypt
+            && entry.0 == user.password_hash
             && entry.1 == md5
         {
             return true;
         }
-        let hash = user.password_bcrypt.clone();
+        let hash = user.password_hash.clone();
         let candidate = md5.clone();
         let ok = tokio::task::spawn_blocking(move || crypto::verify_password_md5(&candidate, &hash)).await.unwrap_or(false);
         if ok {
-            self.verified.insert(user.id, (user.password_bcrypt.clone(), md5));
+            self.verified.insert(user.id, (user.password_hash.clone(), md5));
         }
         ok
     }
 
-    /// Looks up `name` and checks its password md5. `None` on any failure.
+    /// Looks up `name` and checks its password md5. `None` on any failure. A pre-Argon2id
+    /// hash is replaced once the password is known to be right.
     pub async fn login(&self, db: &SqlitePool, name: &str, password_md5: &str) -> Result<Option<User>> {
-        let Some(user) = by_name(db, name).await? else {
+        let Some(mut user) = by_name(db, name).await? else {
             return Ok(None);
         };
-        Ok(self.verify(&user, password_md5).await.then_some(user))
+        if !self.verify(&user, password_md5).await {
+            return Ok(None);
+        }
+        if crypto::needs_rehash(&user.password_hash) {
+            let md5 = password_md5.to_owned();
+            let hash = tokio::task::spawn_blocking(move || crypto::hash_password_md5(&md5)).await??;
+            sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(&hash).bind(user.id).execute(db).await?;
+            self.verified.insert(user.id, (hash.clone(), password_md5.to_ascii_lowercase()));
+            user.password_hash = hash;
+        }
+        Ok(Some(user))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn passwords_use_salted_argon2id_and_old_bcrypt_hashes_upgrade_on_login() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let md5 = crypto::md5_hex("correct horse");
+
+        create(&db, "New", "n@x", "correct horse", "XX").await.unwrap();
+        let fresh = by_name(&db, "New").await.unwrap().unwrap().password_hash;
+        assert!(fresh.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "{fresh}");
+        create(&db, "Twin", "t@x", "correct horse", "XX").await.unwrap();
+        assert_ne!(by_name(&db, "Twin").await.unwrap().unwrap().password_hash, fresh, "same password, different salt");
+
+        let legacy = bcrypt::hash(&md5, 4).unwrap();
+        sqlx::query("INSERT INTO users (username, username_safe, email, password_hash, created_at, last_seen) VALUES ('Old', 'old', 'o@x', ?, 0, 0)")
+            .bind(&legacy)
+            .execute(&db)
+            .await
+            .unwrap();
+        let auth = AuthCache::default();
+        assert!(auth.login(&db, "Old", &crypto::md5_hex("wrong")).await.unwrap().is_none());
+        assert_eq!(by_name(&db, "Old").await.unwrap().unwrap().password_hash, legacy, "a wrong password changes nothing");
+        let user = auth.login(&db, "Old", &md5.to_uppercase()).await.unwrap().expect("bcrypt hash still accepted");
+        assert!(user.password_hash.starts_with("$argon2id$"));
+        assert_eq!(by_name(&db, "Old").await.unwrap().unwrap().password_hash, user.password_hash);
+        assert!(AuthCache::default().login(&db, "Old", &md5).await.unwrap().is_some(), "the new hash verifies");
     }
 }

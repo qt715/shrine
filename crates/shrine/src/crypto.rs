@@ -204,14 +204,29 @@ pub fn md5_hex(data: impl AsRef<[u8]>) -> String {
     hex::encode(Md5::digest(data.as_ref()))
 }
 
-/// Passwords are stored as bcrypt over the lowercase hex md5, because stable
-/// only ever sends the md5 while lazer sends plaintext.
+/// Passwords are stored as a salted Argon2id hash (OWASP's parameters: 19 MiB, 2 passes) over the
+/// lowercase hex md5, because stable only ever sends the md5. lazer and the website hash the
+/// plaintext they receive the same way first. The PHC string carries salt and parameters.
 pub fn hash_password_md5(password_md5: &str) -> anyhow::Result<String> {
-    Ok(bcrypt::hash(password_md5.to_ascii_lowercase(), 11)?)
+    use argon2::password_hash::PasswordHasher;
+    let hash = argon2::Argon2::default().hash_password(password_md5.to_ascii_lowercase().as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(hash.to_string())
 }
 
+/// Checks a password md5 against a stored hash: Argon2id, or bcrypt from before Argon2id
+/// (see [`needs_rehash`]).
 pub fn verify_password_md5(password_md5: &str, hash: &str) -> bool {
-    bcrypt::verify(password_md5.to_ascii_lowercase(), hash).unwrap_or(false)
+    use argon2::password_hash::{PasswordVerifier, phc::PasswordHash};
+    let candidate = password_md5.to_ascii_lowercase();
+    if hash.starts_with("$2") {
+        return bcrypt::verify(candidate, hash).unwrap_or(false);
+    }
+    PasswordHash::new(hash).is_ok_and(|parsed| argon2::Argon2::default().verify_password(candidate.as_bytes(), &parsed).is_ok())
+}
+
+/// Whether a stored hash predates Argon2id and should be replaced at the next successful login.
+pub fn needs_rehash(hash: &str) -> bool {
+    hash.starts_with("$2")
 }
 
 pub fn random_token(bytes: usize) -> String {

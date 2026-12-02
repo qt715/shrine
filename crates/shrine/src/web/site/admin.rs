@@ -286,7 +286,7 @@ async fn action(
         "password" => {
             let password = crypto::random_token(12);
             let hash = crypto::hash_password_md5(&crypto::md5_hex(&password))?;
-            sqlx::query("UPDATE users SET password_bcrypt=? WHERE id=?").bind(hash).bind(id).execute(&app.db).await?;
+            sqlx::query("UPDATE users SET password_hash=? WHERE id=?").bind(hash).bind(id).execute(&app.db).await?;
             session::end_others(&app, id, None).await?;
             account::revoke_oauth(&app, id).await?;
             temporary = Some(password);

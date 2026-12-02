@@ -503,7 +503,7 @@ mod tests {
         let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&db).await.unwrap();
         for sql in [
-            "INSERT INTO users (id, username, username_safe, email, password_bcrypt, created_at, last_seen) VALUES (2, 'p', 'p', 'p@x', '*', 0, 0)",
+            "INSERT INTO users (id, username, username_safe, email, password_hash, created_at, last_seen) VALUES (2, 'p', 'p', 'p@x', '*', 0, 0)",
             "INSERT INTO user_stats (user_id, mode) VALUES (2, 0)",
             // Officially loved, currently served as ranked by rank_all.
             "INSERT INTO beatmaps (id, set_id, md5, status, official_status, mode, artist, title, version, creator, filename, total_length,

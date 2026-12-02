@@ -430,7 +430,7 @@ mod tests {
         let app = crate::state::App::new(config).await.unwrap();
         let md5 = crate::crypto::md5_hex(osu_file());
         for (sql, bind_md5) in [
-            ("INSERT INTO users (id, username, username_safe, email, password_bcrypt, created_at, last_seen) VALUES (2, 'p', 'p', 'p@x', '*', 0, 0)", false),
+            ("INSERT INTO users (id, username, username_safe, email, password_hash, created_at, last_seen) VALUES (2, 'p', 'p', 'p@x', '*', 0, 0)", false),
             (
                 "INSERT INTO beatmaps (id, set_id, md5, status, official_status, mode, artist, title, version, creator, filename, total_length,
                     max_combo, bpm, cs, ar, od, hp, stars, last_update, fetched_at) VALUES (7, 7, ?, 1, 1, 0, '', '', '', '', '', 10, 40, 200, 4, 9, 8, 5, 3, '', unixepoch())",
