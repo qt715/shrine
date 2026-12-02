@@ -50,15 +50,13 @@ pub fn lazer_mods_ranked(list: &Value, rank_custom_rates: bool) -> bool {
 }
 
 /// Whether a stable play stored with lazer mod settings (see [`merge_stable_mods`]) may count.
-/// The bitmask decides as for any stable play; Difficulty Adjust never counts (as in lazer),
-/// custom rates only with `rank_custom_rates`.
+/// The bitmask decides as for any stable play; Difficulty Adjust and mania's Invert and Hold Off
+/// never count (as in lazer), custom rates only with `rank_custom_rates`.
 pub fn stable_mods_ranked(bits: u32, list: &Value, rank_custom_rates: bool) -> bool {
     bits & mods::UNRANKED == 0
-        && list
-            .as_array()
-            .into_iter()
-            .flatten()
-            .all(|m| m["acronym"] != "DA" && (rank_custom_rates || !m["settings"]["speed_change"].is_number()))
+        && list.as_array().into_iter().flatten().all(|m| {
+            !matches!(m["acronym"].as_str(), Some("DA" | "IN" | "HO")) && (rank_custom_rates || !m["settings"]["speed_change"].is_number())
+        })
 }
 
 /// Merges the lazer mods osu-stable-qol-patcher sends with a stable play (the `lazer_mods`
@@ -72,6 +70,7 @@ pub fn merge_stable_mods(mode: u8, bits: u32, sent: &Value) -> Result<(u32, Valu
     let bitmask_acronyms = acronyms(bits & !mods::SPEED);
     let mut rate: Option<(&str, Option<f64>)> = None;
     let mut adjust: Option<&Value> = None;
+    let mut conversion: Option<&str> = None;
     for m in sent {
         let acronym = m["acronym"].as_str().ok_or("a mod without an acronym")?;
         let settings = &m["settings"];
@@ -107,6 +106,16 @@ pub fn merge_stable_mods(mode: u8, bits: u32, sent: &Value) -> Result<(u32, Valu
                     }
                 }
                 adjust = Some(settings);
+            }
+            // lazer's mania conversion mods; stable's bitmask has no bit for them.
+            "IN" | "HO" if mode == 3 => {
+                if conversion.is_some() {
+                    return Err("IN and HO are mutually exclusive".into());
+                }
+                if !(settings.is_null() || settings.as_object().is_some_and(|s| s.is_empty())) {
+                    return Err(format!("{acronym} takes no settings"));
+                }
+                conversion = Some(acronym);
             }
             // Every stable play counts as Classic; lazer_mod_list adds it.
             "CL" => {}
@@ -153,6 +162,9 @@ pub fn merge_stable_mods(mode: u8, bits: u32, sent: &Value) -> Result<(u32, Valu
             Value::Object(s) if !s.is_empty() => json!({ "acronym": "DA", "settings": settings }),
             _ => json!({ "acronym": "DA" }),
         });
+    }
+    if let Some(acronym) = conversion {
+        list.push(json!({ "acronym": acronym }));
     }
     Ok((bits, Value::Array(list)))
 }
@@ -596,6 +608,21 @@ mod tests {
         assert!(refused(3, 0, json!([{"acronym": "DA", "settings": {"overall_difficulty": 15.5}}])));
         assert!(refused(3, 0, json!([{"acronym": "DA", "settings": {"drain_rate": 15}}])));
         assert!(refused(0, 0, json!({"acronym": "DT"})));
+    }
+
+    #[test]
+    fn mania_conversion_mods_are_stored_unranked() {
+        let (bits, list) =
+            merge_stable_mods(3, 0, &json!([{"acronym": "IN"}, {"acronym": "DT", "settings": {"speed_change": 1.2}}])).unwrap();
+        assert_eq!(list, json!([{"acronym": "DT", "settings": {"speed_change": 1.2}}, {"acronym": "IN"}]));
+        assert!(!stable_mods_ranked(bits, &list, true));
+        let (_, list) = merge_stable_mods(3, 0, &json!([{"acronym": "HO", "settings": {}}])).unwrap();
+        assert_eq!(list, json!([{"acronym": "HO"}]));
+        let refused = |mode: u8, sent: Value| merge_stable_mods(mode, 0, &sent).is_err();
+        assert!(refused(0, json!([{"acronym": "IN"}])), "mania only");
+        assert!(refused(3, json!([{"acronym": "IN"}, {"acronym": "HO"}])), "mutually exclusive");
+        assert!(refused(3, json!([{"acronym": "IN"}, {"acronym": "IN"}])));
+        assert!(refused(3, json!([{"acronym": "HO", "settings": {"x": 1}}])));
     }
 
     #[test]
