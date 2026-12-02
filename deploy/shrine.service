@@ -1,0 +1,20 @@
+# /etc/systemd/system/shrine.service — see docs/self-hosting.md
+[Unit]
+Description=Shrine osu! server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=shrine
+WorkingDirectory=/var/lib/shrine
+ExecStart=/usr/local/bin/shrine serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/shrine
+
+[Install]
+WantedBy=multi-user.target

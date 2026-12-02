@@ -67,8 +67,8 @@ async fn login(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Response {
     }
     match start_session(app, &user, &req).await {
         Ok((token, body)) => {
-            let ip = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).unwrap_or("direct");
-            tracing::info!(user = %user.username, version = %req.osu_version, ip, "stable login");
+            let ip = crate::config::client_ip(&app.config, headers, None).map_or_else(|| "direct".to_owned(), |ip| ip.to_string());
+            tracing::info!(user = %user.username, version = %req.osu_version, %ip, "stable login");
             reply(&token, body)
         }
         Err(e) => {

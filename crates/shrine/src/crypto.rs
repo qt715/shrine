@@ -131,13 +131,13 @@ impl Rijndael256 {
     #[cfg(test)]
     pub fn encrypt_block(&self, block: &mut [u8; 32]) {
         Self::add_round_key(block, &self.round_keys[0]);
-        for round in 1..=NR {
+        for (round, key) in self.round_keys.iter().enumerate().skip(1) {
             block.iter_mut().for_each(|b| *b = SBOX[*b as usize]);
             Self::shift_rows(block, false);
             if round != NR {
                 Self::mix_columns(block, false);
             }
-            Self::add_round_key(block, &self.round_keys[round]);
+            Self::add_round_key(block, key);
         }
     }
 
@@ -160,14 +160,14 @@ impl Rijndael256 {
         }
         let mut out = Vec::with_capacity(data.len());
         let mut prev = *iv;
-        for chunk in data.chunks_exact(32) {
-            let mut block: [u8; 32] = chunk.try_into().expect("chunk is 32 bytes");
+        for chunk in data.as_chunks::<32>().0 {
+            let mut block = *chunk;
             self.decrypt_block(&mut block);
             for (b, p) in block.iter_mut().zip(prev) {
                 *b ^= p;
             }
             out.extend_from_slice(&block);
-            prev = chunk.try_into().expect("chunk is 32 bytes");
+            prev = *chunk;
         }
         let pad = *out.last()? as usize;
         if pad == 0 || pad > 32 || out[out.len() - pad..].iter().any(|&b| b as usize != pad) {
@@ -184,8 +184,7 @@ impl Rijndael256 {
         let mut buf = data.to_vec();
         buf.extend(std::iter::repeat_n(pad as u8, pad));
         let mut prev = *iv;
-        for chunk in buf.chunks_exact_mut(32) {
-            let block: &mut [u8; 32] = chunk.try_into().expect("chunk is 32 bytes");
+        for block in buf.as_chunks_mut::<32>().0 {
             for (b, p) in block.iter_mut().zip(prev) {
                 *b ^= p;
             }

@@ -117,8 +117,9 @@ async fn login(
 ) -> Result<Response, SiteError> {
     FormToken::check(&headers, &form.form_token)?;
     let mut keys = vec![format!("name:{}", users::safe_name(&form.username))];
-    if let Some(axum::Extension(ConnectInfo(peer))) = peer {
-        keys.push(format!("ip:{}", peer.ip()));
+    let peer = peer.map(|axum::Extension(ConnectInfo(peer))| peer);
+    if let Some(ip) = crate::config::client_ip(&app.config, &headers, peer) {
+        keys.push(format!("ip:{ip}"));
     }
     let blocked = throttled(&keys, false);
     if !blocked {

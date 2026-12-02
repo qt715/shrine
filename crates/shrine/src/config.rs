@@ -55,6 +55,11 @@ pub struct HttpConfig {
     /// `127.0.0.1`, so local setups should listen on both.
     #[serde(deserialize_with = "one_or_many")]
     pub listen: Vec<SocketAddr>,
+    /// A reverse proxy or tunnel (Caddy, Cloudflare Tunnel, ...) terminates HTTPS on port 443
+    /// and forwards here: public links use `https://` without a port, and the client address is
+    /// the last `X-Forwarded-For` entry. Only enable it when the port isn't reachable directly.
+    #[serde(default)]
+    pub behind_proxy: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,11 +192,12 @@ impl Config {
         Ok(config)
     }
 
+    /// Local setup: own CA, HTTPS on 443 and plain HTTP on 8080, both on loopback.
     pub fn example() -> Self {
         Self {
             domain: "shrine.localhost".into(),
             data_dir: "data".into(),
-            http: Some(HttpConfig { listen: vec!["127.0.0.1:8080".parse().unwrap(), "[::1]:8080".parse().unwrap()] }),
+            http: Some(HttpConfig { listen: vec!["127.0.0.1:8080".parse().unwrap(), "[::1]:8080".parse().unwrap()], behind_proxy: false }),
             https: Some(HttpsConfig {
                 listen: vec!["127.0.0.1:443".parse().unwrap(), "[::1]:443".parse().unwrap()],
                 cert: "certs/server.crt".into(),
@@ -203,6 +209,16 @@ impl Config {
         }
     }
 
+    /// Hosted setup: plain HTTP on loopback behind a proxy that holds the public certificate.
+    pub fn hosted(domain: &str) -> Self {
+        Self {
+            domain: domain.trim().trim_end_matches('.').to_ascii_lowercase(),
+            http: Some(HttpConfig { listen: vec!["127.0.0.1:8080".parse().unwrap()], behind_proxy: true }),
+            https: None,
+            ..Self::example()
+        }
+    }
+
     pub fn data_path(&self, rel: impl AsRef<Path>) -> PathBuf {
         self.data_dir.join(rel)
     }
@@ -211,12 +227,48 @@ impl Config {
     pub fn web_base(&self) -> String {
         match (&self.https, &self.http) {
             (Some(https), _) => format!("https://osu.{}{}", self.domain, port_suffix(https.listen[0], 443)),
+            (None, Some(http)) if http.behind_proxy => format!("https://osu.{}", self.domain),
             (None, Some(http)) => format!("http://osu.{}{}", self.domain, port_suffix(http.listen[0], 80)),
             (None, None) => unreachable!("validated at load"),
         }
+    }
+
+    pub fn behind_proxy(&self) -> bool {
+        self.http.as_ref().is_some_and(|h| h.behind_proxy)
+    }
+}
+
+/// The client's address: the peer, or with `behind_proxy` the last `X-Forwarded-For` entry
+/// (the one the proxy added; earlier entries come from the client and can be forged).
+pub fn client_ip(config: &Config, headers: &axum::http::HeaderMap, peer: Option<SocketAddr>) -> Option<std::net::IpAddr> {
+    if config.behind_proxy() {
+        let forwarded = headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(",");
+        forwarded.rsplit(',').next().and_then(|ip| ip.trim().parse().ok())
+    } else {
+        peer.map(|p| p.ip())
     }
 }
 
 fn port_suffix(addr: SocketAddr, default: u16) -> String {
     if addr.port() == default { String::new() } else { format!(":{}", addr.port()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosted_config_links_https_and_trusts_only_the_proxy_hop() {
+        let hosted = Config::hosted("Example.COM.");
+        assert_eq!(hosted.web_base(), "https://osu.example.com");
+        assert_eq!(Config::example().web_base(), "https://osu.shrine.localhost");
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-forwarded-for", "6.6.6.6, 203.0.113.7".parse().unwrap());
+        let peer = Some("127.0.0.1:5000".parse().unwrap());
+        assert_eq!(client_ip(&hosted, &headers, peer), Some("203.0.113.7".parse().unwrap()));
+        // Without a proxy the header is the client's own claim and ignored.
+        assert_eq!(client_ip(&Config::example(), &headers, peer), Some("127.0.0.1".parse().unwrap()));
+        let written: Config = toml::from_str(&toml::to_string_pretty(&hosted).unwrap()).unwrap();
+        assert!(written.behind_proxy() && written.https.is_none());
+    }
 }

@@ -31,7 +31,7 @@ use crate::config::Config;
 #[command(name = "shrine", version, about = "A private osu! server for stable and lazer")]
 struct Cli {
     /// Path to the configuration file.
-    #[arg(short, long, global = true, default_value = "shrine.toml")]
+    #[arg(short, long, global = true, env = "SHRINE_CONFIG", default_value = "shrine.toml")]
     config: PathBuf,
     #[command(subcommand)]
     command: Command,
@@ -39,8 +39,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Write an example configuration file.
-    Init,
+    /// Write a configuration file: a local setup by default, or with `--behind-proxy` one for a
+    /// public server whose HTTPS a reverse proxy or tunnel terminates.
+    Init {
+        /// Base domain; clients use `c.`, `osu.`, `a.` and `b.<domain>`.
+        #[arg(long)]
+        domain: Option<String>,
+        /// Listen on 127.0.0.1:8080 (plain HTTP) for Caddy, Cloudflare Tunnel or similar.
+        #[arg(long)]
+        behind_proxy: bool,
+    },
     /// Run the server.
     Serve,
     /// Create a local CA and a certificate for the configured domain.
@@ -94,11 +102,17 @@ async fn main() -> Result<()> {
         .init();
     let cli = Cli::parse();
     match cli.command {
-        Command::Init => {
+        Command::Init { domain, behind_proxy } => {
             if cli.config.exists() {
                 bail!("{} already exists", cli.config.display());
             }
-            std::fs::write(&cli.config, toml::to_string_pretty(&Config::example())?)?;
+            let config = match (domain, behind_proxy) {
+                (Some(domain), true) => Config::hosted(&domain),
+                (None, true) => bail!("--behind-proxy needs --domain"),
+                (Some(domain), false) => Config { domain, ..Config::example() },
+                (None, false) => Config::example(),
+            };
+            std::fs::write(&cli.config, toml::to_string_pretty(&config)?)?;
             println!("wrote {}", cli.config.display());
             Ok(())
         }

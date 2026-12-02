@@ -1,0 +1,5 @@
+# /etc/caddy/Caddyfile — replace example.com with your domain (see docs/self-hosting.md).
+# Caddy gets a Let's Encrypt certificate for each name and forwards to Shrine.
+c.example.com, ce.example.com, c4.example.com, osu.example.com, a.example.com, b.example.com {
+	reverse_proxy 127.0.0.1:8080
+}

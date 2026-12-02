@@ -51,7 +51,9 @@ flowchart LR
 
 ## Setup
 
-You need Rust 1.90 or newer.
+**Hosting a server for others?** Follow [docs/self-hosting.md](docs/self-hosting.md): a VPS with Caddy, Cloudflare Tunnel or Tailscale, in four steps. The rest of this section runs Shrine on your own PC under `shrine.localhost`.
+
+You need Rust 1.100 (`rust-toolchain.toml` selects it).
 
 ```sh
 cargo build --release
@@ -155,10 +157,17 @@ Chat bot commands (PM `Shrine` or use them in a channel): `!help`, `!roll`, `!st
 ## Development
 
 ```sh
-cargo test
-cargo clippy --all-targets
+cargo fmt --check
+cargo clippy --locked --all-targets --workspace -- -D warnings
+cargo test --locked --workspace
 ```
+
+CI runs the same three commands. Pushing a `v*` tag publishes a static x86_64 Linux binary as a GitHub release.
 
 Unit tests cover the bancho framing and packets, Rijndael-256 against py3rijndael (the implementation bancho.py uses), MessagePack mod-settings decoding, `.osr` replay encoding, accuracy and mod conversion.
 
 `docs/research/` has the lazer API and SignalR contracts, transcribed from the lazer source with file:line citations.
+
+## License
+
+MIT, see [LICENSE](LICENSE). osu! is a trademark of ppy Pty Ltd; Shrine is not affiliated with ppy.
