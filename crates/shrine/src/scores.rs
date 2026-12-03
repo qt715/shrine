@@ -853,4 +853,48 @@ mod tests {
         sqlx::query("DELETE FROM scores WHERE id = 2").execute(&db).await.unwrap();
         assert_eq!(best_pp().await, Some((1, 50.0)));
     }
+
+    #[tokio::test]
+    async fn positional_score_rows_match_the_scores_table() {
+        // ScoreRow and StableScoreRow decode by position; a migration that adds or reorders
+        // a `scores` column must update them.
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('scores') ORDER BY cid").fetch_all(&db).await.unwrap();
+        assert_eq!(
+            columns,
+            [
+                "id",
+                "user_id",
+                "beatmap_id",
+                "beatmap_md5",
+                "mode",
+                "client",
+                "score",
+                "max_combo",
+                "n300",
+                "n100",
+                "n50",
+                "ngeki",
+                "nkatu",
+                "nmiss",
+                "mods",
+                "mods_json",
+                "statistics_json",
+                "max_statistics_json",
+                "accuracy",
+                "grade",
+                "perfect",
+                "passed",
+                "pp",
+                "has_replay",
+                "unranked",
+                "client_version",
+                "created_at",
+                "started_at",
+                "checksum",
+            ]
+        );
+    }
 }
