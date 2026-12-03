@@ -1,8 +1,10 @@
 //! Formatting helpers and small components shared by every page.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
-use maud::{Markup, html};
+use chrono::{Datelike, Timelike};
+use maud::{Markup, PreEscaped, Render, html};
 use serde_json::Value;
 use sqlx::AssertSqlSafe;
 
@@ -32,24 +34,43 @@ pub fn parse_mode(value: &str) -> Option<i64> {
     }
 }
 
-/// `1234567` → `1,234,567`.
-pub fn number(value: i64) -> String {
-    let digits = value.unsigned_abs().to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+fn write_number(out: &mut String, value: i64) {
     if value < 0 {
         out.push('-');
     }
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
+    let mut n = value.unsigned_abs();
+    let mut buf = [0u8; 26];
+    let mut pos = buf.len();
+    let mut count = 0u8;
+    loop {
+        if count == 3 {
+            pos -= 1;
+            buf[pos] = b',';
+            count = 0;
         }
-        out.push(c);
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        count += 1;
+        if n == 0 {
+            break;
+        }
     }
+    out.push_str(std::str::from_utf8(&buf[pos..]).unwrap_or("0"));
+}
+
+/// `1234567` → `1,234,567`.
+pub fn number(value: i64) -> String {
+    let mut out = String::with_capacity(27);
+    write_number(&mut out, value);
     out
 }
 
 pub fn pp(value: f64) -> String {
-    format!("{}pp", number(value.round() as i64))
+    let mut out = String::with_capacity(29);
+    write_number(&mut out, value.round() as i64);
+    out.push_str("pp");
+    out
 }
 
 /// Accuracy given as a fraction (`0.9876`) or a percentage (`98.76`).
@@ -71,22 +92,47 @@ pub fn playtime(seconds: i64) -> String {
 }
 
 /// A `<time>` element showing relative time, with the exact UTC time on hover.
-pub fn ago(ts: i64) -> Markup {
-    let Some(at) = chrono::DateTime::from_timestamp(ts, 0) else { return html! {} };
-    let diff = crate::online::now() - ts;
-    let text = match diff {
-        ..60 => "just now".to_owned(),
-        60..3600 => plural(diff / 60, "minute"),
-        3600..86400 => plural(diff / 3600, "hour"),
-        86400..2_592_000 => plural(diff / 86400, "day"),
-        2_592_000..31_536_000 => plural(diff / 2_592_000, "month"),
-        _ => plural(diff / 31_536_000, "year"),
-    };
-    html! { time datetime=(at.to_rfc3339()) title=(at.format("%Y-%m-%d %H:%M UTC")) { (text) } }
+pub fn ago(ts: i64) -> impl Render {
+    struct Ago(i64);
+    impl Render for Ago {
+        fn render_to(&self, out: &mut String) {
+            let Some(at) = chrono::DateTime::from_timestamp(self.0, 0) else { return };
+            let diff = crate::online::now() - self.0;
+            let _ = write!(
+                out,
+                "<time datetime=\"{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00\" title=\"{:04}-{:02}-{:02} {:02}:{:02} UTC\">",
+                at.year(),
+                at.month(),
+                at.day(),
+                at.hour(),
+                at.minute(),
+                at.second(),
+                at.year(),
+                at.month(),
+                at.day(),
+                at.hour(),
+                at.minute(),
+            );
+            match diff {
+                ..60 => out.push_str("just now"),
+                60..3600 => write_plural(out, diff / 60, "minute"),
+                3600..86400 => write_plural(out, diff / 3600, "hour"),
+                86400..2_592_000 => write_plural(out, diff / 86400, "day"),
+                2_592_000..31_536_000 => write_plural(out, diff / 2_592_000, "month"),
+                _ => write_plural(out, diff / 31_536_000, "year"),
+            }
+            out.push_str("</time>");
+        }
+    }
+    Ago(ts)
 }
 
-fn plural(n: i64, unit: &str) -> String {
-    if n == 1 { format!("1 {unit} ago") } else { format!("{n} {unit}s ago") }
+fn write_plural(out: &mut String, n: i64, unit: &str) {
+    let _ = write!(out, "{n} {unit}");
+    if n != 1 {
+        out.push('s');
+    }
+    out.push_str(" ago");
 }
 
 pub fn date(ts: i64) -> String {
@@ -94,28 +140,43 @@ pub fn date(ts: i64) -> String {
 }
 
 /// Flag emoji from regional indicators, with the code as tooltip.
-pub fn flag(country: &str) -> Markup {
-    let bytes = country.as_bytes();
-    if bytes.len() != 2 || !bytes[0].is_ascii_alphabetic() || !bytes[1].is_ascii_alphabetic() {
-        // No emoji: the white flag is missing from many fonts and renders as a box.
-        return html! { span.flag.flag-unknown title="Unknown country" { "?" } };
+pub fn flag(country: &str) -> impl Render + '_ {
+    struct Flag<'a>(&'a str);
+    impl Render for Flag<'_> {
+        fn render_to(&self, out: &mut String) {
+            let bytes = self.0.as_bytes();
+            if bytes.len() != 2 || !bytes[0].is_ascii_alphabetic() || !bytes[1].is_ascii_alphabetic() {
+                // No emoji: the white flag is missing from many fonts and renders as a box.
+                out.push_str(r#"<span class="flag flag-unknown" title="Unknown country">?</span>"#);
+                return;
+            }
+            let code_bytes = [bytes[0].to_ascii_uppercase(), bytes[1].to_ascii_uppercase()];
+            let code = std::str::from_utf8(&code_bytes).unwrap_or("XX");
+            if code == "XX" {
+                out.push_str(r#"<span class="flag flag-unknown" title="Unknown country">?</span>"#);
+                return;
+            }
+            let c0 = char::from_u32(0x1F1E6 + u32::from(code_bytes[0] - b'A')).unwrap_or('?');
+            let c1 = char::from_u32(0x1F1E6 + u32::from(code_bytes[1] - b'A')).unwrap_or('?');
+            out.push_str(r#"<span class="flag" title=""#);
+            out.push_str(code);
+            out.push_str(r#"">"#);
+            out.push(c0);
+            out.push(c1);
+            out.push_str("</span>");
+        }
     }
-    let code_bytes = [bytes[0].to_ascii_uppercase(), bytes[1].to_ascii_uppercase()];
-    let code = std::str::from_utf8(&code_bytes).unwrap_or("XX");
-    if code == "XX" {
-        return html! { span.flag.flag-unknown title="Unknown country" { "?" } };
-    }
-    let c0 = char::from_u32(0x1F1E6 + u32::from(code_bytes[0] - b'A')).unwrap_or('?');
-    let c1 = char::from_u32(0x1F1E6 + u32::from(code_bytes[1] - b'A')).unwrap_or('?');
-    let mut emoji = [0u8; 8];
-    let n0 = c0.encode_utf8(&mut emoji[..4]).len();
-    let n1 = c1.encode_utf8(&mut emoji[n0..n0 + 4]).len();
-    let emoji = std::str::from_utf8(&emoji[..n0 + n1]).unwrap_or("?");
-    html! { span.flag title=(code) { (emoji) } }
+    Flag(country)
 }
 
-pub fn avatar(user_id: i64, size: u32) -> Markup {
-    html! { img.avatar src={ "/a/" (user_id) } width=(size) height=(size) loading="lazy" alt=""; }
+pub fn avatar(user_id: i64, size: u32) -> impl Render {
+    struct Avatar(i64, u32);
+    impl Render for Avatar {
+        fn render_to(&self, out: &mut String) {
+            let _ = write!(out, r#"<img class="avatar" src="/a/{}" width="{}" height="{}" loading="lazy" alt="">"#, self.0, self.1, self.1);
+        }
+    }
+    Avatar(user_id, size)
 }
 
 /// Flag + linked username.
@@ -154,60 +215,79 @@ pub fn status_badge(value: i64) -> Markup {
 }
 
 /// Grade badge; `passed = false` shows F regardless of the stored grade.
-pub fn grade(grade: &str, passed: bool) -> Markup {
-    let (label, class) = match (passed, grade) {
-        (false, _) => ("F", "f"),
-        (_, "XH") => ("SS", "xh"),
-        (_, "X") => ("SS", "x"),
-        (_, "SH") => ("S", "sh"),
-        (_, "S") => ("S", "s"),
-        (_, "A") => ("A", "a"),
-        (_, "B") => ("B", "b"),
-        (_, "C") => ("C", "c"),
-        (_, "D") => ("D", "d"),
-        _ => ("F", "f"),
-    };
-    html! { span class={ "grade grade-" (class) } { (label) } }
+pub fn grade(grade: &str, passed: bool) -> PreEscaped<&'static str> {
+    PreEscaped(match (passed, grade) {
+        (false, _) => r#"<span class="grade grade-f">F</span>"#,
+        (_, "XH") => r#"<span class="grade grade-xh">SS</span>"#,
+        (_, "X") => r#"<span class="grade grade-x">SS</span>"#,
+        (_, "SH") => r#"<span class="grade grade-sh">S</span>"#,
+        (_, "S") => r#"<span class="grade grade-s">S</span>"#,
+        (_, "A") => r#"<span class="grade grade-a">A</span>"#,
+        (_, "B") => r#"<span class="grade grade-b">B</span>"#,
+        (_, "C") => r#"<span class="grade grade-c">C</span>"#,
+        (_, "D") => r#"<span class="grade grade-d">D</span>"#,
+        _ => r#"<span class="grade grade-f">F</span>"#,
+    })
 }
 
 /// Mod acronyms. lazer scores show their settings (e.g. `DT 1.3x`) on hover.
-pub fn mods(score: &ScoreRow) -> Markup {
-    if let Some(Value::Array(mods)) = score.mods_json.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()) {
-        let list: Vec<(String, String)> = mods
-            .iter()
-            .filter_map(|m| {
-                let acronym = m["acronym"].as_str()?.to_owned();
-                let settings = match m.get("settings") {
-                    Some(Value::Object(s)) if !s.is_empty() => s.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", "),
-                    _ => String::new(),
+pub fn mods(score: &ScoreRow) -> impl Render + '_ {
+    struct Mods<'a>(&'a ScoreRow);
+    impl Render for Mods<'_> {
+        fn render_to(&self, out: &mut String) {
+            if let Some(Value::Array(mods)) = self.0.mods_json.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()) {
+                let list: Vec<(String, String)> = mods
+                    .iter()
+                    .filter_map(|m| {
+                        let acronym = m["acronym"].as_str()?.to_owned();
+                        let settings = match m.get("settings") {
+                            Some(Value::Object(s)) if !s.is_empty() => {
+                                s.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", ")
+                            }
+                            _ => String::new(),
+                        };
+                        Some((acronym, settings))
+                    })
+                    .collect();
+                let rendered = html! {
+                    span.mods {
+                        @for (acronym, settings) in &list {
+                            span.mod title=[(!settings.is_empty()).then_some(settings)] { (acronym) }
+                        }
+                    }
                 };
-                Some((acronym, settings))
-            })
-            .collect();
-        return html! {
-            span.mods {
-                @for (acronym, settings) in &list {
-                    span.mod title=[(!settings.is_empty()).then_some(settings)] { (acronym) }
-                }
+                out.push_str(&rendered.0);
+                return;
             }
-        };
+            let bits = self.0.mods as u32;
+            if bits == 0 {
+                out.push_str(r#"<span class="mods"></span>"#);
+                return;
+            }
+            out.push_str(r#"<span class="mods">"#);
+            for m in rosu_mods::GameModsIntermode::from_bits(bits).iter() {
+                out.push_str(r#"<span class="mod">"#);
+                out.push_str(m.acronym().as_str());
+                out.push_str("</span>");
+            }
+            out.push_str("</span>");
+        }
     }
-    let bits = score.mods as u32;
-    if bits == 0 {
-        return html! { span.mods {} };
-    }
-    let mods = rosu_mods::GameModsIntermode::from_bits(bits);
-    html! {
-        span.mods {
-            @for m in mods.iter() {
-                span.mod { (m.acronym().as_str()) }
+    Mods(score)
+}
+
+pub fn client_badge(client: &str) -> impl Render + '_ {
+    struct ClientBadge<'a>(&'a str);
+    impl Render for ClientBadge<'_> {
+        fn render_to(&self, out: &mut String) {
+            match self.0 {
+                "stable" => out.push_str(r#"<span class="badge client-stable">stable</span>"#),
+                "lazer" => out.push_str(r#"<span class="badge client-lazer">lazer</span>"#),
+                other => out.push_str(&html! { span class={ "badge client-" (other) } { (other) } }.0),
             }
         }
     }
-}
-
-pub fn client_badge(client: &str) -> Markup {
-    html! { span class={ "badge client-" (client) } { (client) } }
+    ClientBadge(client)
 }
 
 /// Previous/next links; `href(page)` builds the URL for a 1-based page.
@@ -282,7 +362,7 @@ mod tests {
 
     #[test]
     fn flags_reject_non_letters() {
-        assert_eq!(flag("de").into_string(), r#"<span class="flag" title="DE">🇩🇪</span>"#);
-        assert!(flag("1<").into_string().contains("Unknown"));
+        assert_eq!(flag("de").render().into_string(), r#"<span class="flag" title="DE">🇩🇪</span>"#);
+        assert!(flag("1<").render().into_string().contains("Unknown"));
     }
 }
