@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -16,6 +15,7 @@ use tokio::sync::mpsc;
 use super::auth::BearerUser;
 use super::json as j;
 use crate::config::Config;
+use crate::fastjson::Json;
 use crate::online::{Identity, Session};
 use crate::state::AppState;
 use crate::users;

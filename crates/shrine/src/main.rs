@@ -10,6 +10,8 @@ mod commands;
 mod config;
 mod country;
 mod crypto;
+mod fastdb;
+mod fastjson;
 mod images;
 mod lazer;
 mod multiplayer;
@@ -200,6 +202,7 @@ async fn serve(config: Config) -> Result<()> {
     let rescored = scores::apply_custom_rate_rule(&app).await?;
     if restatused > 0 || rescored > 0 {
         let players = scoring::recalculate_all(&app.db, &app.config.beatmaps).await?;
+        app.boards.clear();
         tracing::info!(
             difficulties = restatused,
             custom_rate_scores = rescored,

@@ -5,15 +5,16 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::Router;
 use axum::extract::{OriginalUri, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{auth::BearerUser, json as j};
+use crate::fastjson::Json;
 use crate::{state::AppState, users, web::form::FormFields};
 
 pub fn router() -> Router<AppState> {
@@ -408,7 +409,7 @@ pub(super) async fn profile_counts(app: &AppState, user: i64, mode: u8, value: &
                 COALESCE((SELECT pm_friends_only FROM lazer_options WHERE user_id = ?1), 0),
                 (SELECT COUNT(*) FROM lazer_favourites WHERE user_id = ?1),
                 (SELECT COUNT(*) FROM lazer_comments WHERE user_id = ?1 AND deleted_at IS NULL),
-                (SELECT COUNT(DISTINCT beatmap_md5) FROM scores WHERE user_id = ?1),
+                (SELECT COUNT(*) FROM user_map_plays WHERE user_id = ?1),
                 (SELECT COUNT(*) FROM user_best_pp WHERE user_id = ?1 AND mode = ?2),
                 (SELECT COUNT(*) FROM scores WHERE user_id = ?1 AND mode = ?2 AND created_at > ?3),
                 (SELECT COUNT(*) FROM lazer_pins p JOIN scores s ON s.id = p.score_id WHERE p.user_id = ?1 AND s.mode = ?2),

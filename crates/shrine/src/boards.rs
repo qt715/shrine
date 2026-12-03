@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use dashmap::DashMap;
+use parking_lot::RwLock;
 use sqlx::{FromRow, Row, sqlite::SqliteRow};
 
 use crate::scores::{STABLE, Scope, StableScoreRow};
@@ -43,6 +44,7 @@ impl Key {
 #[derive(Default)]
 pub struct Boards {
     boards: DashMap<Key, Arc<Board>>,
+    ranks: [RwLock<Option<Arc<PpRanks>>>; 4],
     /// Bumped by every invalidation, so a board loaded while one happened isn't cached.
     generation: AtomicU64,
 }
@@ -68,6 +70,22 @@ impl Boards {
         Ok(Some(board))
     }
 
+    /// The pp ranking of one mode (0-3), loading it on a miss.
+    pub async fn ranks<'e>(&self, db: impl sqlx::SqliteExecutor<'e>, mode: u8) -> Result<Arc<PpRanks>> {
+        let slot = &self.ranks[usize::from(mode & 3)];
+        if let Some(ranks) = &*slot.read()
+            && ranks.loaded.elapsed() < MAX_AGE
+        {
+            return Ok(ranks.clone());
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        let ranks = Arc::new(PpRanks::load(db, mode).await?);
+        if self.generation.load(Ordering::Acquire) == generation {
+            *slot.write() = Some(ranks.clone());
+        }
+        Ok(ranks)
+    }
+
     /// After a score on this map, mode and client was stored or changed.
     pub fn invalidate(&self, md5: &str, mode: u8, client: &str) {
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -76,11 +94,65 @@ impl Boards {
         }
     }
 
-    /// After a change that can touch any board: a player restricted, renamed, moved country or
-    /// made a bot, or scores changed in bulk.
+    /// After a player's pp in `mode` changed. The ranking is reloaded whole on its next use:
+    /// patching it in place would need the player's old pp and eligibility, which the
+    /// recalculation doesn't have, and a reload is one indexed scan.
+    pub fn invalidate_ranks(&self, mode: u8) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        *self.ranks[usize::from(mode & 3)].write() = None;
+    }
+
+    /// After a change that can touch any board or ranking: a player restricted, renamed,
+    /// moved country or made a bot, or scores or statistics changed in bulk.
     pub fn clear(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.boards.clear();
+        for slot in &self.ranks {
+            *slot.write() = None;
+        }
+    }
+}
+
+/// Every ranked player's pp in one mode, best first: a global rank is a binary search, a
+/// country rank a count over the players ahead. Players with no pp are left out (they have no
+/// rank), as are restricted players and bots (they don't count towards anyone's).
+pub struct PpRanks {
+    loaded: Instant,
+    pp: Box<[f64]>,
+    country: Box<[u16]>,
+}
+
+impl PpRanks {
+    async fn load<'e>(db: impl sqlx::SqliteExecutor<'e>, mode: u8) -> Result<Self> {
+        let rows: Vec<(f64, String)> = sqlx::query_as(
+            "SELECT s.pp, u.country FROM user_stats s JOIN users u ON u.id = s.user_id
+             WHERE s.mode = ? AND s.pp > 0 AND (u.privileges & 1) = 1 AND NOT u.is_bot
+             ORDER BY s.pp DESC",
+        )
+        .bind(i64::from(mode))
+        .fetch_all(db)
+        .await?;
+        let (pp, country): (Vec<f64>, Vec<u16>) = rows.iter().map(|(pp, country)| (*pp, country_key(country))).unzip();
+        Ok(Self { loaded: Instant::now(), pp: pp.into(), country: country.into() })
+    }
+
+    /// Ranked players ahead of a player with `pp`.
+    fn ahead(&self, pp: f64) -> usize {
+        self.pp.partition_point(|&p| p > pp)
+    }
+
+    /// One more than the ranked players with strictly more pp (ties share a rank).
+    pub fn global(&self, pp: f64) -> i64 {
+        self.ahead(pp) as i64 + 1
+    }
+
+    /// [`Self::global`] among the players of `country`.
+    pub fn country(&self, pp: f64, country: &str) -> i64 {
+        let want = country_key(country);
+        let ahead = &self.country[..self.ahead(pp)];
+        let (chunks, rest) = ahead.as_chunks::<16>();
+        let hits: u32 = chunks.iter().map(|lanes| mask16(lanes, |k| k == want).count_ones()).sum();
+        i64::from(hits) + rest.iter().filter(|&&k| k == want).count() as i64 + 1
     }
 }
 
@@ -307,6 +379,9 @@ mod tests {
                             let sql = scores::leaderboard_sql(&mut conn, md5, 0, client, &scope, limit).await.unwrap();
                             let ids: Vec<i64> = board.top(&scope, limit as usize).unwrap().into_iter().map(|i| board.id(i)).collect();
                             assert_eq!(ids, sql.iter().map(|s| s.id).collect::<Vec<_>>(), "{md5} {client} {scope:?} {limit}");
+                            // Rows read by fastdb decode exactly as sqlx decodes them.
+                            let fast = scores::leaderboard_conn(&app, &mut conn, md5, 0, client, &scope, limit).await.unwrap();
+                            assert_eq!(format!("{fast:?}"), format!("{sql:?}"));
                         }
                     }
                     for user in 2..60 {
@@ -342,6 +417,70 @@ mod tests {
         check().await;
         // Restricting a player hides them from everyone but themselves.
         sqlx::query("UPDATE users SET privileges = 0 WHERE id = 5").execute(&app.db).await.unwrap();
+        app.boards.clear();
+        check().await;
+    }
+}
+
+#[cfg(test)]
+mod rank_tests {
+    /// Random pp (ties included) for players of several countries, some restricted or bots;
+    /// every global and country rank must equal the SQL count it replaced.
+    #[tokio::test]
+    async fn ranks_match_sql_counts() {
+        let mut config = crate::config::Config::example();
+        config.data_dir = std::env::temp_dir().join(format!("shrine-test-ranks-{}", uuid::Uuid::new_v4()));
+        let app = crate::state::App::new(config).await.unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for id in 2..400 {
+            let country = ["DE", "JP", "US", "PL"][next(4) as usize];
+            sqlx::query("INSERT INTO users (id, username, username_safe, email, password_hash, country, privileges, is_bot, created_at, last_seen) VALUES (?, ?, ?, ?, '*', ?, ?, ?, 0, 0)")
+                .bind(id).bind(format!("P{id}")).bind(format!("p{id}")).bind(format!("{id}@x")).bind(country)
+                .bind(i64::from(next(10) != 0)).bind(next(20) == 0)
+                .execute(&app.db).await.unwrap();
+            // Few distinct values, so ties happen; some players have none.
+            sqlx::query("INSERT INTO user_stats (user_id, mode, pp) VALUES (?, 0, ?)")
+                .bind(id)
+                .bind(next(60) as f64 * 12.5)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+        let check = async || {
+            let ranks = app.boards.ranks(&app.db, 0).await.unwrap();
+            let players: Vec<(i64, f64, String, bool)> = sqlx::query_as(
+                "SELECT s.user_id, s.pp, u.country, u.is_bot FROM user_stats s JOIN users u ON u.id = s.user_id WHERE s.mode = 0 AND s.pp > 0",
+            )
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
+            for (id, pp, country, bot) in players {
+                let (global, local): (i64, i64) = sqlx::query_as(
+                    "SELECT COUNT(*) + 1, COUNT(*) FILTER (WHERE u.country = ?2) + 1 FROM user_stats s JOIN users u ON u.id = s.user_id
+                     WHERE s.mode = 0 AND s.pp > ?1 AND (u.privileges & 1) = 1 AND NOT u.is_bot",
+                )
+                .bind(pp)
+                .bind(&country)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+                assert_eq!((ranks.global(pp), ranks.country(pp, &country)), (global, local), "player {id} pp {pp} {country}");
+                // Bots get no statistics at all.
+                let stats = crate::scoring::load_mode_stats(&app, id, 0).await.unwrap();
+                assert_eq!(stats.rank, if bot { 0 } else { global });
+            }
+        };
+        check().await;
+        sqlx::query("UPDATE user_stats SET pp = 10000 WHERE user_id IN (7, 8, 9)").execute(&app.db).await.unwrap();
+        app.boards.invalidate_ranks(0);
+        check().await;
+        sqlx::query("UPDATE users SET privileges = 0 WHERE id = 7").execute(&app.db).await.unwrap();
         app.boards.clear();
         check().await;
     }

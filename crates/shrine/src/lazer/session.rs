@@ -22,7 +22,7 @@ pub async fn get_or_create(app: &AppState, user_id: i32) -> Result<Arc<Session>>
     let friends: Vec<(i64,)> = sqlx::query_as("SELECT friend_id FROM friends WHERE user_id = ?").bind(user.id).fetch_all(&app.db).await?;
     let mut state = SessionState {
         friends: friends.iter().map(|(id,)| *id as i32).collect(),
-        stats: scoring::load_stats(&app.db, user.id).await?,
+        stats: scoring::load_stats(app, user.id).await?,
         silence_end: user.silence_end,
         block_non_friend_pms: sqlx::query_scalar("SELECT pm_friends_only FROM lazer_options WHERE user_id=?")
             .bind(user.id)

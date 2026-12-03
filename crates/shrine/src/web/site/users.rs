@@ -1,6 +1,7 @@
 use super::{PageMeta, PageResult, SiteError, Viewer, fmt, layout, layout_with_meta};
 use crate::{
     beatmaps::Beatmap,
+    fastdb::Arg,
     online::ModeStats,
     scores::ScoreRow,
     state::AppState,
@@ -103,61 +104,57 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
         let suffix = requested_mode.map(|m| format!("/{}", fmt::mode_slug(m))).unwrap_or_default();
         return Ok(Redirect::permanent(&format!("/users/{}{suffix}", player.id)).into_response());
     }
-    let stats = crate::scoring::load_stats(&app.db, player.id).await?;
+    let stats = crate::scoring::load_stats(&app, player.id).await?;
     // No mode in the URL: the overall view across every mode.
     let mode = requested_mode;
     let overall = overall_stats(&stats);
     let stat = mode.map_or(&overall, |m| &stats[m as usize]);
     let (country_rank, pinned, best, firsts, recent, favourites) = {
         let mut conn = app.db.acquire().await?;
-        let country_rank: i64 = match mode {
-            Some(mode) if stat.pp > 0.0 => {
-                sqlx::query_scalar("SELECT COUNT(*) + 1 FROM user_stats s JOIN users u ON u.id=s.user_id WHERE s.mode=? AND s.pp>? AND u.country=? AND NOT u.is_bot AND (u.privileges & 1)=1")
-                    .bind(mode).bind(stat.pp).bind(&player.country).fetch_one(&mut *conn).await?
-            }
+        let country_rank = match mode {
+            Some(mode) if stat.pp > 0.0 => app.boards.ranks(&mut *conn, (mode & 3) as u8).await?.country(stat.pp, &player.country),
             _ => 0,
         };
-        let pinned: Vec<ScoreRow> = sqlx::query_as(
+        let args = [Arg::Int(player.id), Arg::from(mode)];
+        let pinned = ScoreRow::query(
+            &app,
             "SELECT s.*, u.username, u.country FROM lazer_pins p JOIN scores s ON s.id=p.score_id JOIN users u ON u.id=s.user_id
-             WHERE p.user_id=?1 AND s.user_id=?2 AND (?3 IS NULL OR s.mode=?3) ORDER BY s.pp DESC, s.id DESC LIMIT 50",
-        )
-        .bind(player.id)
-        .bind(player.id)
-        .bind(mode)
-        .fetch_all(&mut *conn)
-        .await?;
+             WHERE p.user_id=?1 AND s.user_id=?1 AND (?2 IS NULL OR s.mode=?2) ORDER BY s.pp DESC, s.id DESC LIMIT 50",
+            &args,
+        )?;
         // Two statements, not `?2 IS NULL OR mode = ?2`: a prepared statement gets one plan, and
         // each case needs its own index (user_best_pp_overall vs user_best_pp_rank) to avoid a sort.
-        let best: Vec<ScoreRow> = sqlx::query_as(if mode.is_some() {
-            "SELECT s.*, u.username, u.country FROM user_best_pp bp JOIN scores s ON s.id=bp.score_id JOIN users u ON u.id=s.user_id
-             WHERE bp.user_id=?1 AND bp.mode=?2 ORDER BY bp.pp DESC, bp.score_id ASC LIMIT 50"
-        } else {
-            "SELECT s.*, u.username, u.country FROM user_best_pp bp JOIN scores s ON s.id=bp.score_id JOIN users u ON u.id=s.user_id
-             WHERE bp.user_id=?1 AND ?2 IS NULL ORDER BY bp.pp DESC, bp.score_id ASC LIMIT 50"
-        })
-        .bind(player.id)
-        .bind(mode)
-        .fetch_all(&mut *conn)
-        .await?;
+        let best = ScoreRow::query(
+            &app,
+            if mode.is_some() {
+                "SELECT s.*, u.username, u.country FROM user_best_pp bp JOIN scores s ON s.id=bp.score_id JOIN users u ON u.id=s.user_id
+                 WHERE bp.user_id=?1 AND bp.mode=?2 ORDER BY bp.pp DESC, bp.score_id ASC LIMIT 50"
+            } else {
+                "SELECT s.*, u.username, u.country FROM user_best_pp bp JOIN scores s ON s.id=bp.score_id JOIN users u ON u.id=s.user_id
+                 WHERE bp.user_id=?1 AND ?2 IS NULL ORDER BY bp.pp DESC, bp.score_id ASC LIMIT 50"
+            },
+            &args,
+        )?;
         let firsts: Vec<ScoreRow> = if restricted {
             profile_scores(&mut conn, player.id, mode, "AND s.passed=1 AND s.unranked=0 AND NOT EXISTS (SELECT 1 FROM scores x JOIN users v ON v.id=x.user_id WHERE x.beatmap_md5=s.beatmap_md5 AND x.mode=s.mode AND x.client=s.client AND x.passed=1 AND x.unranked=0 AND (v.privileges & 1)=1 AND (x.score>s.score OR (x.score=s.score AND x.id<s.id))) ORDER BY s.created_at DESC LIMIT 50").await?
         } else {
-            sqlx::query_as(
+            ScoreRow::query(
+                &app,
                 "SELECT s.*, u.username, u.country FROM map_firsts f JOIN scores s ON s.id=f.score_id JOIN users u ON u.id=s.user_id
                  WHERE f.user_id=?1 AND (?2 IS NULL OR f.mode=?2) ORDER BY f.created_at DESC LIMIT 50",
-            )
-            .bind(player.id)
-            .bind(mode)
-            .fetch_all(&mut *conn)
-            .await?
+                &args,
+            )?
         };
-        let recent = profile_scores(
-            &mut conn,
-            player.id,
-            mode,
-            "AND s.created_at >= unixepoch()-86400 ORDER BY s.created_at DESC, s.id DESC LIMIT 50",
-        )
-        .await?;
+        // `mode IN (0, 1, 2, 3)` lets the (user_id, mode, created_at) index range over the last
+        // day in each mode; with only the `?2 IS NULL OR` filter it walked every score the
+        // player ever set.
+        let recent = ScoreRow::query(
+            &app,
+            "SELECT s.*, u.username, u.country FROM scores s JOIN users u ON u.id=s.user_id
+             WHERE s.user_id=?1 AND s.mode IN (0, 1, 2, 3) AND (?2 IS NULL OR s.mode=?2) AND s.created_at >= unixepoch()-86400
+             ORDER BY s.created_at DESC, s.id DESC LIMIT 50",
+            &args,
+        )?;
         let favourites: Vec<(i64, String, String)> = sqlx::query_as(
             "SELECT f.set_id, COALESCE((SELECT b.artist FROM beatmaps b WHERE b.set_id=f.set_id LIMIT 1), json_extract(bs.data,'$.artist'), ''), COALESCE((SELECT b.title FROM beatmaps b WHERE b.set_id=f.set_id LIMIT 1), json_extract(bs.data,'$.title'), 'Beatmap set #' || f.set_id) FROM lazer_favourites f LEFT JOIN beatmapsets bs ON bs.id=f.set_id WHERE f.user_id=? ORDER BY f.set_id DESC")
             .bind(player.id).fetch_all(&mut *conn).await?;

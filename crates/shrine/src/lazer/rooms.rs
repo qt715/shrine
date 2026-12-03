@@ -1,16 +1,17 @@
 //! osu-web room listings, asynchronous playlists and multiplayer scores.
 
 use anyhow::{Result, ensure};
+use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
-use axum::{Json, Router};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use super::auth::BearerUser;
 use super::json as j;
+use crate::fastjson::Json;
 use crate::signalr::multiplayer::{
     self as mp,
     model::{Item, Room, Settings},

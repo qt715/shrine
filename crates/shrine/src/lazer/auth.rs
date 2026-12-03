@@ -1,6 +1,5 @@
 //! OAuth password/refresh grants and bearer-token authentication for lazer.
 
-use axum::Json;
 use axum::extract::{FromRequestParts, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
@@ -8,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::crypto::{md5_hex, random_token};
+use crate::fastjson::Json;
 use crate::online::now;
 use crate::state::AppState;
 use crate::users;

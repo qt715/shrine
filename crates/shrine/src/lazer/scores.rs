@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -13,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::auth::BearerUser;
 use super::json as j;
+use crate::fastjson::Json;
 use crate::replay::{self, Frame};
 use crate::scores::{self, LAZER, NewScore, Scope};
 use crate::scoring::{self, Hits};

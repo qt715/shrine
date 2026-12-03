@@ -1,6 +1,5 @@
 //! lazer API: users, friends, beatmaps, search, rankings and startup endpoints.
 
-use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -9,6 +8,7 @@ use serde_json::{Value, json};
 
 use super::auth::BearerUser;
 use super::json as j;
+use crate::fastjson::Json;
 use crate::state::AppState;
 use crate::{scoring, users};
 
@@ -22,7 +22,7 @@ fn internal(e: anyhow::Error) -> Response {
 }
 
 async fn user_json(app: &AppState, user: &users::User, mode: Option<u8>) -> anyhow::Result<Value> {
-    let stats = scoring::load_stats(&app.db, user.id).await?;
+    let stats = scoring::load_stats(app, user.id).await?;
     let mut value = j::user(app, user, &stats, mode.unwrap_or(0));
     super::content::profile_counts(app, user.id, mode.unwrap_or(0), &mut value).await?;
     Ok(value)
@@ -369,7 +369,7 @@ pub async fn rankings(
     let mut ranking = Vec::new();
     for (id,) in ids {
         if let Ok(Some(u)) = users::by_id(&app.db, id).await
-            && let Ok(stats) = scoring::load_stats(&app.db, id).await
+            && let Ok(stats) = scoring::load_stats(&app, id).await
         {
             let mut entry = j::statistics(&stats[mode as usize]);
             entry["user"] = j::compact_user(&app, u.id, &u.username, &u.country);

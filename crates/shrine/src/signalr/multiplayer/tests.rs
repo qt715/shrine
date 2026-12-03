@@ -34,6 +34,7 @@ fn app() -> AppState {
     Arc::new(App {
         config,
         db,
+        reader: crate::fastdb::Reader::new(std::path::Path::new(":memory:")).unwrap(),
         online: crate::online::Online::new(),
         bots: Default::default(),
         matches: Default::default(),

@@ -11,6 +11,7 @@ use sqlx::SqlitePool;
 
 use crate::config::BeatmapConfig;
 use crate::online::ModeStats;
+use crate::state::AppState;
 
 pub mod mods {
     pub const NO_FAIL: u32 = 1;
@@ -451,24 +452,24 @@ pub async fn recalculate_stats_conn(conn: &mut sqlx::SqliteConnection, config: &
     Ok(())
 }
 
-pub async fn load_mode_stats(db: &SqlitePool, user_id: i64, mode: i64) -> Result<ModeStats> {
-    let row: Option<StatsRow> = sqlx::query_as(
-        "SELECT s.*,
-                CASE WHEN s.pp > 0 THEN (
-                    SELECT COUNT(*) + 1 FROM user_stats o JOIN users u ON u.id = o.user_id
-                    WHERE o.mode = s.mode AND o.pp > s.pp AND (u.privileges & 1) = 1 AND NOT u.is_bot
-                ) ELSE 0 END AS rank
-         FROM user_stats s JOIN users subject ON subject.id = s.user_id WHERE s.user_id = ? AND s.mode = ? AND NOT subject.is_bot",
-    )
-    .bind(user_id)
-    .bind(mode)
-    .fetch_optional(db)
-    .await?;
-    Ok(row.map_or_else(ModeStats::default, stats_from_row))
+macro_rules! stats_select {
+    () => {
+        "SELECT s.* FROM user_stats s JOIN users subject ON subject.id = s.user_id WHERE s.user_id = ? AND NOT subject.is_bot"
+    };
 }
 
-fn stats_from_row(row: StatsRow) -> ModeStats {
-    ModeStats {
+pub async fn load_mode_stats(app: &AppState, user_id: i64, mode: i64) -> Result<ModeStats> {
+    let row: Option<StatsRow> =
+        sqlx::query_as(concat!(stats_select!(), " AND s.mode = ?")).bind(user_id).bind(mode).fetch_optional(&app.db).await?;
+    match row {
+        Some(row) => stats_from_row(app, row).await,
+        None => Ok(ModeStats::default()),
+    }
+}
+
+async fn stats_from_row(app: &AppState, row: StatsRow) -> Result<ModeStats> {
+    let rank = if row.pp > 0.0 { app.boards.ranks(&app.db, (row.mode & 3) as u8).await?.global(row.pp) } else { 0 };
+    Ok(ModeStats {
         ranked_score: row.ranked_score,
         total_score: row.total_score,
         playcount: row.playcount,
@@ -477,31 +478,21 @@ fn stats_from_row(row: StatsRow) -> ModeStats {
         max_combo: row.max_combo,
         accuracy: row.accuracy,
         pp: row.pp,
-        rank: row.rank,
+        rank,
         count_xh: row.count_xh,
         count_x: row.count_x,
         count_sh: row.count_sh,
         count_s: row.count_s,
         count_a: row.count_a,
-    }
+    })
 }
 
-pub async fn load_stats(db: &SqlitePool, user_id: i64) -> Result<[ModeStats; 4]> {
+pub async fn load_stats(app: &AppState, user_id: i64) -> Result<[ModeStats; 4]> {
     let mut out: [ModeStats; 4] = Default::default();
-    let rows: Vec<StatsRow> = sqlx::query_as(
-        "SELECT s.*,
-                CASE WHEN s.pp > 0 THEN (
-                    SELECT COUNT(*) + 1 FROM user_stats o JOIN users u ON u.id = o.user_id
-                    WHERE o.mode = s.mode AND o.pp > s.pp AND (u.privileges & 1) = 1 AND NOT u.is_bot
-                ) ELSE 0 END AS rank
-         FROM user_stats s JOIN users subject ON subject.id = s.user_id WHERE s.user_id = ? AND NOT subject.is_bot",
-    )
-    .bind(user_id)
-    .fetch_all(db)
-    .await?;
+    let rows: Vec<StatsRow> = sqlx::query_as(stats_select!()).bind(user_id).fetch_all(&app.db).await?;
     for row in rows {
         let Some(slot) = out.get_mut(row.mode as usize) else { continue };
-        *slot = stats_from_row(row);
+        *slot = stats_from_row(app, row).await?;
     }
     Ok(out)
 }
@@ -517,7 +508,6 @@ struct StatsRow {
     max_combo: i64,
     accuracy: f64,
     pp: f64,
-    rank: i64,
     count_xh: i64,
     count_x: i64,
     count_sh: i64,

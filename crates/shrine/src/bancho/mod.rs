@@ -85,7 +85,7 @@ async fn start_session(app: &AppState, user: &users::User, req: &LoginRequest) -
         logout(app, &old).await;
     }
 
-    let stats = scoring::load_stats(&app.db, user.id).await?;
+    let stats = scoring::load_stats(app, user.id).await?;
     let friends: Vec<(i64,)> = sqlx::query_as("SELECT friend_id FROM friends WHERE user_id = ?").bind(user.id).fetch_all(&app.db).await?;
     let state = SessionState {
         utc_offset: req.utc_offset,

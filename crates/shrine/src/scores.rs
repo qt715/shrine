@@ -3,6 +3,8 @@
 use anyhow::Result;
 use sqlx::{AssertSqlSafe, FromRow, Row, SqlitePool, sqlite::SqliteRow};
 
+use crate::fastdb;
+
 use crate::beatmaps::Beatmap;
 use crate::online::{ModeStats, now};
 use crate::scoring::{self, Hits};
@@ -47,43 +49,108 @@ pub struct ScoreRow {
     pub country: String,
 }
 
+/// Positional column reads, so one decoder serves sqlx rows and [`fastdb`] rows.
+trait Columns {
+    type Error;
+    fn int(&self, i: usize) -> Result<i64, Self::Error>;
+    fn real(&self, i: usize) -> Result<f64, Self::Error>;
+    fn text(&self, i: usize) -> Result<String, Self::Error>;
+    fn opt_int(&self, i: usize) -> Result<Option<i64>, Self::Error>;
+    fn opt_text(&self, i: usize) -> Result<Option<String>, Self::Error>;
+    fn bool(&self, i: usize) -> Result<bool, Self::Error> {
+        self.int(i).map(|v| v != 0)
+    }
+}
+
+impl Columns for SqliteRow {
+    type Error = sqlx::Error;
+    fn int(&self, i: usize) -> Result<i64, sqlx::Error> {
+        self.try_get(i)
+    }
+    fn real(&self, i: usize) -> Result<f64, sqlx::Error> {
+        self.try_get(i)
+    }
+    fn bool(&self, i: usize) -> Result<bool, sqlx::Error> {
+        self.try_get(i)
+    }
+    fn text(&self, i: usize) -> Result<String, sqlx::Error> {
+        self.try_get(i)
+    }
+    fn opt_int(&self, i: usize) -> Result<Option<i64>, sqlx::Error> {
+        self.try_get(i)
+    }
+    fn opt_text(&self, i: usize) -> Result<Option<String>, sqlx::Error> {
+        self.try_get(i)
+    }
+}
+
+impl Columns for fastdb::Row<'_> {
+    type Error = anyhow::Error;
+    fn int(&self, i: usize) -> Result<i64> {
+        Ok(fastdb::Row::int(self, i as i32))
+    }
+    fn real(&self, i: usize) -> Result<f64> {
+        Ok(fastdb::Row::real(self, i as i32))
+    }
+    fn text(&self, i: usize) -> Result<String> {
+        fastdb::Row::text(self, i as i32).map(str::to_owned)
+    }
+    fn opt_int(&self, i: usize) -> Result<Option<i64>> {
+        Ok(fastdb::Row::opt_int(self, i as i32))
+    }
+    fn opt_text(&self, i: usize) -> Result<Option<String>> {
+        Ok(fastdb::Row::opt_text(self, i as i32)?.map(str::to_owned))
+    }
+}
+
+impl ScoreRow {
+    /// Positional reads match `SELECT s.*, u.username, u.country` and avoid 31 column-name
+    /// HashMap lookups per decoded row.
+    fn decode<C: Columns>(row: &C) -> Result<Self, C::Error> {
+        Ok(Self {
+            id: row.int(0)?,
+            user_id: row.int(1)?,
+            beatmap_id: row.int(2)?,
+            beatmap_md5: row.text(3)?,
+            mode: row.int(4)?,
+            client: row.text(5)?,
+            score: row.int(6)?,
+            max_combo: row.int(7)?,
+            n300: row.int(8)?,
+            n100: row.int(9)?,
+            n50: row.int(10)?,
+            ngeki: row.int(11)?,
+            nkatu: row.int(12)?,
+            nmiss: row.int(13)?,
+            mods: row.int(14)?,
+            mods_json: row.opt_text(15)?,
+            statistics_json: row.opt_text(16)?,
+            max_statistics_json: row.opt_text(17)?,
+            accuracy: row.real(18)?,
+            grade: row.text(19)?,
+            perfect: row.bool(20)?,
+            passed: row.bool(21)?,
+            pp: row.real(22)?,
+            has_replay: row.bool(23)?,
+            unranked: row.bool(24)?,
+            client_version: row.text(25)?,
+            created_at: row.int(26)?,
+            started_at: row.opt_int(27)?,
+            checksum: row.opt_text(28)?,
+            username: row.text(29)?,
+            country: row.text(30)?,
+        })
+    }
+
+    /// Every row of a `SELECT s.*, u.username, u.country …` query, read with [`fastdb`].
+    pub fn query(app: &AppState, sql: &'static str, args: &[fastdb::Arg<'_>]) -> Result<Vec<Self>> {
+        app.reader.query(sql, args, |row| Self::decode(row))
+    }
+}
+
 impl<'r> FromRow<'r, SqliteRow> for ScoreRow {
     fn from_row(row: &'r SqliteRow) -> std::result::Result<Self, sqlx::Error> {
-        // Positional reads match `SELECT s.*, u.username, u.country` and avoid 31 column-name
-        // HashMap lookups per decoded row.
-        Ok(Self {
-            id: row.try_get(0)?,
-            user_id: row.try_get(1)?,
-            beatmap_id: row.try_get(2)?,
-            beatmap_md5: row.try_get(3)?,
-            mode: row.try_get(4)?,
-            client: row.try_get(5)?,
-            score: row.try_get(6)?,
-            max_combo: row.try_get(7)?,
-            n300: row.try_get(8)?,
-            n100: row.try_get(9)?,
-            n50: row.try_get(10)?,
-            ngeki: row.try_get(11)?,
-            nkatu: row.try_get(12)?,
-            nmiss: row.try_get(13)?,
-            mods: row.try_get(14)?,
-            mods_json: row.try_get(15)?,
-            statistics_json: row.try_get(16)?,
-            max_statistics_json: row.try_get(17)?,
-            accuracy: row.try_get(18)?,
-            grade: row.try_get(19)?,
-            perfect: row.try_get(20)?,
-            passed: row.try_get(21)?,
-            pp: row.try_get(22)?,
-            has_replay: row.try_get(23)?,
-            unranked: row.try_get(24)?,
-            client_version: row.try_get(25)?,
-            created_at: row.try_get(26)?,
-            started_at: row.try_get(27)?,
-            checksum: row.try_get(28)?,
-            username: row.try_get(29)?,
-            country: row.try_get(30)?,
-        })
+        Self::decode(row)
     }
 }
 
@@ -222,22 +289,22 @@ pub async fn leaderboard_conn(
         && let Some(top) = board.top(scope, limit.max(0) as usize)
     {
         let ids: Vec<i64> = top.into_iter().map(|i| board.id(i)).collect();
-        return rows_by_id(conn, &ids).await;
+        return rows_by_id(app, &ids);
     }
     leaderboard_sql(conn, md5, mode, client, scope, limit).await
 }
 
-/// Full rows for `ids`, in that order.
-async fn rows_by_id(conn: &mut sqlx::SqliteConnection, ids: &[i64]) -> Result<Vec<ScoreRow>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut rows: Vec<ScoreRow> = sqlx::query_as(AssertSqlSafe(format!("{SELECT} WHERE s.id IN (SELECT value FROM json_each(?))")))
-        .bind(serde_json::to_string(ids)?)
-        .fetch_all(&mut *conn)
-        .await?;
-    rows.sort_by_key(|row| ids.iter().position(|&id| id == row.id));
-    Ok(rows)
+/// Full rows for `ids`, in that order (ids no longer stored are skipped): one primary-key
+/// lookup each on a single connection, which also keeps the order without a sort.
+fn rows_by_id(app: &AppState, ids: &[i64]) -> Result<Vec<ScoreRow>> {
+    const BY_ID: &str = "SELECT s.*, u.username, u.country FROM scores s JOIN users u ON u.id = s.user_id WHERE s.id = ?1";
+    app.reader.with(|conn| {
+        let mut rows = Vec::with_capacity(ids.len());
+        for &id in ids {
+            rows.extend(conn.query(BY_ID, &[fastdb::Arg::Int(id)], |row| ScoreRow::decode(row))?);
+        }
+        Ok(rows)
+    })
 }
 
 pub async fn leaderboard_sql(
@@ -479,7 +546,7 @@ pub async fn personal_best_conn(
         && let Some(board) = app.boards.get(conn, md5, mode, client).await?
     {
         let Some((i, rank)) = board.personal_best(user_id) else { return Ok(None) };
-        return Ok(rows_by_id(conn, &[board.id(i)]).await?.pop().map(|row| (row, rank)));
+        return Ok(rows_by_id(app, &[board.id(i)])?.pop().map(|row| (row, rank)));
     }
     personal_best_sql(conn, md5, mode, client, user_id, mods).await
 }
@@ -706,7 +773,7 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
     };
 
     let stats_before =
-        if need_charts { crate::scoring::load_mode_stats(&app.db, new.user_id, i64::from(mode)).await? } else { ModeStats::default() };
+        if need_charts { crate::scoring::load_mode_stats(app, new.user_id, i64::from(mode)).await? } else { ModeStats::default() };
     let previous_best = if need_charts { personal_best(&app.db, &map.md5, mode, new.client, new.user_id, None).await? } else { None };
 
     let json = |v: &Option<std::collections::HashMap<String, u32>>| v.as_ref().map(|m| serde_json::to_string(m).unwrap_or_default());
@@ -779,6 +846,9 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
     };
     tx.commit().await?;
     app.boards.invalidate(&map.md5, mode, new.client);
+    if new.passed {
+        app.boards.invalidate_ranks(mode);
+    }
     app.beatmaps.record_play_in_cache(map.id, new.passed);
     if let Some((score, first_place, position)) = events {
         use crate::webhooks::Event;
@@ -800,7 +870,7 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
     let stable_session = app.online.stable(new.user_id as i32);
     let lazer_session = app.online.lazer(new.user_id as i32);
     let stats_after = if need_charts || stable_session.is_some() || lazer_session.is_some() {
-        let mode_stats = crate::scoring::load_mode_stats(&app.db, new.user_id, i64::from(mode)).await?;
+        let mode_stats = crate::scoring::load_mode_stats(app, new.user_id, i64::from(mode)).await?;
         for session in [&stable_session, &lazer_session].into_iter().flatten() {
             session.state.lock().stats[mode as usize] = mode_stats.clone();
         }
@@ -1051,6 +1121,46 @@ mod tests {
         assert_eq!(best_pp().await, Some((2, 80.0)));
         sqlx::query("DELETE FROM scores WHERE id = 2").execute(&db).await.unwrap();
         assert_eq!(best_pp().await, Some((1, 50.0)));
+    }
+
+    #[tokio::test]
+    async fn user_map_plays_counts_distinct_maps_through_every_change() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        for id in 2..5 {
+            sqlx::query("INSERT INTO users (id, username, username_safe, email, password_hash, created_at, last_seen) VALUES (?, ?, ?, ?, '*', 0, 0)")
+                .bind(id).bind(format!("u{id}")).bind(format!("u{id}")).bind(format!("{id}@x"))
+                .execute(&db).await.unwrap();
+        }
+        let check = async || {
+            let (kept, distinct): (Vec<(i64, i64)>, Vec<_>) = (
+                sqlx::query_as("SELECT user_id, COUNT(*) FROM user_map_plays GROUP BY user_id ORDER BY user_id")
+                    .fetch_all(&db)
+                    .await
+                    .unwrap(),
+                sqlx::query_as("SELECT user_id, COUNT(DISTINCT beatmap_md5) FROM scores GROUP BY user_id ORDER BY user_id")
+                    .fetch_all(&db)
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(kept, distinct);
+        };
+        // The same map in two modes and twice in one mode counts once.
+        for (user, md5, mode) in [(2, "a", 0), (2, "a", 1), (2, "a", 0), (2, "b", 0), (3, "a", 0), (4, "c", 2)] {
+            sqlx::query("INSERT INTO scores (user_id, beatmap_id, beatmap_md5, mode, client, score, max_combo, n300, n100, n50, ngeki, nkatu, nmiss, mods, accuracy, grade, perfect, passed, pp, created_at)
+                         VALUES (?, 1, ?, ?, 'lazer', 1, 1, 1, 0, 0, 0, 0, 0, 0, 1.0, 'X', 1, 1, 1.0, 0)")
+                .bind(user).bind(md5).bind(mode)
+                .execute(&db).await.unwrap();
+        }
+        check().await;
+        sqlx::query("DELETE FROM scores WHERE id = 1").execute(&db).await.unwrap();
+        check().await;
+        sqlx::query("UPDATE scores SET beatmap_md5 = 'd' WHERE id = 4").execute(&db).await.unwrap();
+        check().await;
+        sqlx::query("UPDATE scores SET user_id = 3 WHERE id = 2").execute(&db).await.unwrap();
+        check().await;
+        sqlx::query("DELETE FROM users WHERE id = 4").execute(&db).await.unwrap();
+        check().await;
     }
 
     #[tokio::test]

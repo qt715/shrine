@@ -103,6 +103,8 @@ db.executemany("""INSERT INTO scores (user_id, beatmap_id, beatmap_md5, mode, cl
                   VALUES (?,?,?,0,?,?,?,?,?,?,0,0,?,?,?,?,0,?,?,0,?)""", rows)
 bench = db.execute("SELECT id FROM users WHERE username = 'Bench'").fetchone()[0]
 db.executemany("UPDATE scores SET user_id = ? WHERE id = ?", [(bench, i) for i in random.sample(range(1, 200_000), 3000)])
+# Mid-table, so profile and /me pages compute a real rank.
+db.execute("UPDATE user_stats SET pp = 4000 WHERE user_id = ? AND mode = 0", (bench,))
 db.commit()
 db.execute("ANALYZE")
 db.close()

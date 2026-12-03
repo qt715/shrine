@@ -14,10 +14,17 @@ use crate::users::AuthCache;
 
 pub type AppState = Arc<App>;
 pub type CountryCache = DashMap<(i64, bool), (std::time::Instant, Arc<Vec<String>>)>;
+/// A map keyed by user id, hashed with FxHash instead of SipHash: a few multiplications rather
+/// than ~20 rounds per lookup, and leaderboards look up several per row. Only for maps whose
+/// keys are existing users' ids (sessions, uploads), which a client can't choose to collide;
+/// maps keyed by ids from requests keep the default hasher.
+pub type IdMap<K, V> = DashMap<K, V, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
 
 pub struct App {
     pub config: Config,
     pub db: SqlitePool,
+    /// Raw reads for the hottest queries; see `fastdb`.
+    pub reader: crate::fastdb::Reader,
     pub online: Online,
     pub bots: crate::bots::BotChat,
     pub matches: Matches,
@@ -29,9 +36,9 @@ pub struct App {
     /// Custom avatar version (newest file mtime, unix milliseconds) per user id, loaded from
     /// `avatars/` at startup and updated on upload/removal so `lazer::json::compact_user` avoids
     /// per-row `stat()`. Part of avatar URLs, which are cached as immutable.
-    pub avatar_versions: DashMap<i64, u64>,
+    pub avatar_versions: IdMap<i64, u64>,
     /// The same for profile banners (`banners/`).
-    pub banner_versions: DashMap<i64, u64>,
+    pub banner_versions: IdMap<i64, u64>,
     /// Short-lived cache of distinct countries with ranked players per `(mode, is_performance)`.
     pub ranking_countries: CountryCache,
     pub webhooks: crate::webhooks::Webhooks,
@@ -43,6 +50,7 @@ impl App {
             std::fs::create_dir_all(config.data_path(dir)).with_context(|| format!("creating {dir} directory"))?;
         }
         let db = open_db(&config).await?;
+        let reader = crate::fastdb::Reader::new(&config.data_path("shrine.db"))?;
         let http = reqwest::Client::builder()
             // Not "private": catboy.best answers 403 to every User-Agent containing that word.
             .user_agent(concat!("shrine/", env!("CARGO_PKG_VERSION"), " (self-hosted osu! server)"))
@@ -71,6 +79,7 @@ impl App {
         Ok(Arc::new(App {
             config,
             db,
+            reader,
             online,
             bots: crate::bots::BotChat::default(),
             matches: Matches::default(),
@@ -85,10 +94,9 @@ impl App {
         }))
     }
 
+    /// No `is_empty()` shortcut: on a DashMap that locks and counts every shard, costing more
+    /// than the one-shard lookup it would skip.
     pub fn avatar_version(&self, id: i64) -> u64 {
-        if self.avatar_versions.is_empty() {
-            return 0;
-        }
         self.avatar_versions.get(&id).map_or(0, |v| *v)
     }
 
@@ -119,7 +127,7 @@ fn file_version(dir: &std::path::Path, exts: &[&str], id: i64) -> Option<u64> {
     exts.iter().filter_map(|ext| modified_millis(&std::fs::metadata(dir.join(format!("{id}.{ext}"))).ok()?)).max()
 }
 
-fn refresh_version(versions: &DashMap<i64, u64>, dir: &std::path::Path, exts: &[&str], id: i64) {
+fn refresh_version(versions: &IdMap<i64, u64>, dir: &std::path::Path, exts: &[&str], id: i64) {
     let newest = file_version(dir, exts, id);
     if let Some(version) = newest {
         versions.insert(id, version);
@@ -128,8 +136,8 @@ fn refresh_version(versions: &DashMap<i64, u64>, dir: &std::path::Path, exts: &[
     }
 }
 
-fn load_versions(dir: &std::path::Path, exts: &[&str]) -> DashMap<i64, u64> {
-    let versions: DashMap<i64, u64> = DashMap::new();
+fn load_versions(dir: &std::path::Path, exts: &[&str]) -> IdMap<i64, u64> {
+    let versions = IdMap::default();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return versions;
     };

@@ -1,12 +1,12 @@
 //! `POST /users`: in-game registration for both stable and lazer.
 
-use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use super::form::FormFields;
+use crate::fastjson::Json;
 use crate::state::AppState;
 use crate::users;
 

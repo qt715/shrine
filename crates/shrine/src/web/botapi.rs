@@ -1,15 +1,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::{StatusCode, header, request::Parts};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::bots::{self, Bot, BotChat};
+use crate::fastjson::Json;
 use crate::state::AppState;
 use crate::{chat, users};
 

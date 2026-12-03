@@ -2565,6 +2565,7 @@ dependencies = [
  "reqwest",
  "rosu-mods",
  "rosu-pp",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha1 0.11.0",
@@ -2581,6 +2582,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zmij",
 ]
 
 [[package]]

@@ -232,8 +232,8 @@ impl Channel {
 #[derive(Default)]
 pub struct Online {
     pub by_token: DashMap<String, Arc<Session>>,
-    stable: DashMap<i32, Arc<Session>>,
-    lazer: DashMap<i32, Arc<Session>>,
+    stable: crate::state::IdMap<i32, Arc<Session>>,
+    lazer: crate::state::IdMap<i32, Arc<Session>>,
     pub channels: DashMap<String, Arc<Mutex<Channel>>>,
     next_channel_id: AtomicI64,
 }

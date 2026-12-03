@@ -2,7 +2,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
 use parking_lot::Mutex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -200,7 +199,7 @@ impl Bot {
 
 #[derive(Default)]
 pub struct BotChat {
-    active: DashMap<i32, Arc<Bot>>,
+    active: crate::state::IdMap<i32, Arc<Bot>>,
     refresh: tokio::sync::Mutex<()>,
 }
 

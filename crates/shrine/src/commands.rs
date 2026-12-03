@@ -58,7 +58,7 @@ async fn stats(app: &AppState, sender: &Session, name: Option<&str>) -> anyhow::
     };
     let Some(user) = user else { return Ok("No such user.".to_owned()) };
     let mode = sender.state.lock().status.mode.min(3) as usize;
-    let s = &scoring::load_stats(&app.db, user.id).await?[mode];
+    let s = &scoring::load_stats(app, user.id).await?[mode];
     Ok(format!(
         "{} | #{} | {:.0}pp | {:.2}% | {} plays | ranked score {}",
         user.username, s.rank, s.pp, s.accuracy, s.playcount, s.ranked_score
