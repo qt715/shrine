@@ -92,7 +92,7 @@ impl App {
     }
 }
 
-const AVATAR_FILES: &[&str] = &["webp", "jpg", "png"];
+const AVATAR_FILES: &[&str] = &["jpg", "png"];
 const BANNER_FILES: &[&str] = &["webp"];
 
 /// Milliseconds, not seconds: two uploads within one second must still get different URLs.

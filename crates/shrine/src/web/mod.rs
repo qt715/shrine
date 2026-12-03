@@ -100,24 +100,18 @@ async fn stable_bancho_fallback(state: State<AppState>, headers: axum::http::Hea
     StatusCode::METHOD_NOT_ALLOWED.into_response()
 }
 
-/// `/a/{id}` (stable, via `a.<domain>`) serves the JPEG or PNG copy; `/a/{id}.webp` (lazer and
-/// the website) the WebP one, falling back to the stable copy until a picture stored before WebP
-/// existed has been converted.
+/// The player's avatar (PNG or JPEG), else the server's `default.*`, else the built-in one.
 async fn avatar(State(app): State<AppState>, Path(id): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
-    let webp = id.ends_with(".webp");
     let id: String = id.chars().take_while(char::is_ascii_digit).collect();
     let dir = app.config.data_path("avatars");
-    let mut names = Vec::with_capacity(5);
+    let mut names = Vec::with_capacity(4);
     if !id.is_empty() {
-        if webp {
-            names.push(format!("{id}.webp"));
-        }
         names.extend([format!("{id}.png"), format!("{id}.jpg")]);
     }
     names.extend(["default.png".to_owned(), "default.jpg".to_owned()]);
-    // Only Shrine's own `.webp` links carry the avatar version, so only they can be cached for
-    // good; stable may add a query of its own to `a.<domain>/{id}`.
-    let immutable = webp && query.is_some();
+    // Only Shrine's own links carry `v=<avatar version>`, so only they can be cached for good;
+    // stable may add a query of its own to `a.<domain>/{id}`.
+    let immutable = query.is_some_and(|q| q.starts_with("v="));
     for name in names {
         if let Some(response) = serve_image(&dir.join(&name), immutable, &headers).await {
             return response;

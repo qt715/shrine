@@ -66,14 +66,14 @@ pub fn statistics(s: &ModeStats) -> Value {
     })
 }
 
-/// `{web base}/a/{id}.webp?{version}`. Stock lazer only loads images from `*.ppy.sh`;
+/// `{web base}/a/{id}?v={version}`. Stock lazer only loads images from `*.ppy.sh`;
 /// the Shrine launcher also trusts the server's own API/website host, which is
 /// why this uses the web host rather than `a.<domain>`. The version (avatar file
 /// mtime) changes the URL when a player uploads a new picture, because lazer
 /// caches textures by URL for the whole session; it also lets the server mark the
-/// response immutable. lazer decodes WebP; stable, which can't, uses `a.<domain>/{id}`.
+/// response immutable (see `web::avatar`).
 pub fn avatar_url(config: &Config, id: i64) -> String {
-    format!("{}/a/{id}.webp?{}", crate::web::base_url(config), crate::state::avatar_file_version(config, id))
+    format!("{}/a/{id}?v={}", crate::web::base_url(config), crate::state::avatar_file_version(config, id))
 }
 
 /// Compact user for leaderboards, chat and score listings.
@@ -83,7 +83,7 @@ pub fn compact_user(app: &AppState, id: i64, username: &str, country: &str) -> V
         "id": id,
         "username": username,
         "country_code": country,
-        "avatar_url": format!("{}/a/{id}.webp?{version}", crate::web::base_url(&app.config)),
+        "avatar_url": format!("{}/a/{id}?v={version}", crate::web::base_url(&app.config)),
         "is_online": app.online.is_online(id as i32),
         "is_bot": id == i64::from(crate::users::BOT_ID),
         "is_supporter": true,
@@ -273,7 +273,7 @@ struct AvatarUrl<'a> {
 
 impl Serialize for AvatarUrl<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&format_args!("{}/a/{}.webp?{}", self.base, self.id, self.version))
+        serializer.collect_str(&format_args!("{}/a/{}?v={}", self.base, self.id, self.version))
     }
 }
 

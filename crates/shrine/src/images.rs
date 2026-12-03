@@ -5,9 +5,10 @@
 //! off, and a phone photo can be several megabytes.
 //!
 //! Files, in the data directory:
-//! - `avatars/<id>.webp`: lazer and the website (both decode WebP; about half a JPEG's size).
-//! - `avatars/<id>.jpg`, or `.png` when transparent: stable, whose image loader has no WebP.
-//! - `banners/<id>.webp`: stable never shows banners, so WebP is the only copy.
+//! - `avatars/<id>.jpg`, or `.png` when transparent: what every client downloads. Not WebP:
+//!   stable's image loader most likely can't decode it.
+//! - `banners/<id>.webp`: only lazer and the website show banners, and both decode WebP, at
+//!   about two thirds of a JPEG's size.
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -21,8 +22,7 @@ use crate::state::AppState;
 /// Upload size limit for either kind of image.
 pub const MAX_UPLOAD: usize = 5 * 1024 * 1024;
 
-/// Lossy WebP quality: at 256×256 indistinguishable from the stable JPEG at quality 88, at
-/// roughly half its size.
+/// Lossy WebP quality for banners: indistinguishable from JPEG at quality 88 at these sizes.
 const WEBP_QUALITY: u8 = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,9 +58,9 @@ pub struct Crop {
 }
 
 pub struct Processed {
-    pub webp: Vec<u8>,
-    /// Avatars only: the copy stable downloads, and its extension (`jpg`, or `png` when transparent).
-    pub stable: Option<(Vec<u8>, &'static str)>,
+    pub bytes: Vec<u8>,
+    /// `jpg` or `png` for avatars, `webp` for banners.
+    pub ext: &'static str,
 }
 
 /// One decode at a time: a large photo takes ~100 MiB while decoding, which a 1 GiB VPS can
@@ -107,64 +107,64 @@ fn process_blocking(bytes: &[u8], crop: Option<Crop>, kind: Kind) -> Result<Proc
     let scaled = framed.resize_exact(w, h, FilterType::CatmullRom);
     let alpha = scaled.color().has_alpha();
 
-    let mut webp = Vec::new();
-    let mut encoder = image_webp::WebPEncoder::new(&mut webp);
-    let mut params = image_webp::EncoderParams::default();
-    params.use_lossy = true;
-    params.lossy_quality = WEBP_QUALITY;
-    encoder.set_params(params);
-    let encoded = if alpha {
-        encoder.encode(scaled.to_rgba8().as_raw(), w, h, image_webp::ColorType::Rgba8)
-    } else {
-        encoder.encode(scaled.to_rgb8().as_raw(), w, h, image_webp::ColorType::Rgb8)
-    };
-    encoded.map_err(|_| SAVE_FAILED)?;
-
-    let stable = match kind {
-        Kind::Banner => None,
-        Kind::Avatar => {
-            let mut out = Vec::new();
-            if alpha {
-                scaled.to_rgba8().write_to(&mut Cursor::new(&mut out), ImageFormat::Png).map_err(|_| SAVE_FAILED)?;
-                Some((out, "png"))
+    let mut bytes = Vec::new();
+    let ext = match kind {
+        Kind::Banner => {
+            let mut encoder = image_webp::WebPEncoder::new(&mut bytes);
+            let mut params = image_webp::EncoderParams::default();
+            params.use_lossy = true;
+            params.lossy_quality = WEBP_QUALITY;
+            encoder.set_params(params);
+            let encoded = if alpha {
+                encoder.encode(scaled.to_rgba8().as_raw(), w, h, image_webp::ColorType::Rgba8)
             } else {
-                scaled.to_rgb8().write_with_encoder(JpegEncoder::new_with_quality(&mut out, 88)).map_err(|_| SAVE_FAILED)?;
-                Some((out, "jpg"))
-            }
+                encoder.encode(scaled.to_rgb8().as_raw(), w, h, image_webp::ColorType::Rgb8)
+            };
+            encoded.map_err(|_| SAVE_FAILED)?;
+            "webp"
+        }
+        Kind::Avatar if alpha => {
+            scaled.to_rgba8().write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png).map_err(|_| SAVE_FAILED)?;
+            "png"
+        }
+        Kind::Avatar => {
+            scaled.to_rgb8().write_with_encoder(JpegEncoder::new_with_quality(&mut bytes, 88)).map_err(|_| SAVE_FAILED)?;
+            "jpg"
         }
     };
-    Ok(Processed { webp, stable })
+    Ok(Processed { bytes, ext })
 }
 
-/// Writes a processed image for player `id` and updates the in-memory version that ends up
-/// in its URLs.
+/// Writes a processed image for player `id`, removes the copy in any other format, and updates
+/// the in-memory version that ends up in its URLs.
 pub async fn store(app: &AppState, id: i64, kind: Kind, image: Processed) -> std::io::Result<()> {
     let dir = app.config.data_path(kind.dir());
-    // The WebP goes first and the version comes from the last file written, so a client that
-    // sees the new version always finds both files.
-    write_atomic(dir.join(format!("{id}.webp")), &image.webp).await?;
-    if let Some((bytes, ext)) = image.stable {
-        write_atomic(dir.join(format!("{id}.{ext}")), &bytes).await?;
-        remove(dir.join(format!("{id}.{}", if ext == "png" { "jpg" } else { "png" }))).await?;
+    write_atomic(dir.join(format!("{id}.{}", image.ext)), &image.bytes).await?;
+    for ext in FORMATS.iter().filter(|ext| **ext != image.ext) {
+        remove(dir.join(format!("{id}.{ext}"))).await?;
     }
-    match kind {
-        Kind::Avatar => app.refresh_avatar_version(id),
-        Kind::Banner => app.refresh_banner_version(id),
-    }
+    refresh(app, id, kind);
     Ok(())
 }
 
-/// Deletes every file of player `id`'s avatar or banner.
+/// Deletes player `id`'s avatar or banner.
 pub async fn delete(app: &AppState, id: i64, kind: Kind) -> std::io::Result<()> {
     let dir = app.config.data_path(kind.dir());
-    for ext in ["webp", "jpg", "png"] {
+    for ext in FORMATS {
         remove(dir.join(format!("{id}.{ext}"))).await?;
     }
+    refresh(app, id, kind);
+    Ok(())
+}
+
+/// Every format a stored picture may have, including older ones.
+const FORMATS: [&str; 3] = ["jpg", "png", "webp"];
+
+fn refresh(app: &AppState, id: i64, kind: Kind) {
     match kind {
         Kind::Avatar => app.refresh_avatar_version(id),
         Kind::Banner => app.refresh_banner_version(id),
     }
-    Ok(())
 }
 
 /// Write then rename, so clients never download a half-written picture.
@@ -181,8 +181,8 @@ async fn remove(path: PathBuf) -> std::io::Result<()> {
     }
 }
 
-/// Converts pictures stored before uploads were re-encoded: avatars without a WebP copy (often
-/// the raw upload, several megabytes and not square) and JPEG banners. Runs once in the
+/// Converts pictures stored before uploads were re-encoded: avatars that aren't 256×256 (the
+/// raw upload, often several megabytes and not square) and JPEG banners. Runs in the
 /// background at startup; after the first run there is nothing left to do.
 pub async fn migrate(app: AppState) {
     let mut converted = 0;
@@ -191,11 +191,7 @@ pub async fn migrate(app: AppState) {
             let result = async {
                 let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
                 let image = process(bytes.into(), None, kind).await.map_err(str::to_owned)?;
-                store(&app, id, kind, image).await.map_err(|e| e.to_string())?;
-                if kind == Kind::Banner {
-                    remove(path.clone()).await.map_err(|e| e.to_string())?;
-                }
-                Ok::<_, String>(())
+                store(&app, id, kind, image).await.map_err(|e| e.to_string())
             }
             .await;
             match result {
@@ -218,12 +214,13 @@ fn legacy_files(config: &Config, kind: Kind) -> Vec<(i64, PathBuf)> {
         .filter_map(|entry| {
             let path = entry.path();
             let ext = path.extension()?.to_str()?;
-            let wanted = match kind {
-                Kind::Avatar => matches!(ext, "png" | "jpg"),
+            let id = path.file_stem()?.to_str()?.parse::<i64>().ok()?;
+            let legacy = match kind {
+                // Reads only the header.
+                Kind::Avatar => matches!(ext, "png" | "jpg") && image::image_dimensions(&path).ok() != Some(Kind::Avatar.size()),
                 Kind::Banner => ext == "jpg",
             };
-            let id = path.file_stem()?.to_str()?.parse::<i64>().ok()?;
-            (wanted && (kind == Kind::Banner || !dir.join(format!("{id}.webp")).exists())).then_some((id, path))
+            legacy.then_some((id, path))
         })
         .collect();
     // Converted once per player; from the PNG if an old upload left both, since that is the
@@ -288,18 +285,13 @@ mod tests {
     #[tokio::test]
     async fn uploads_are_reencoded_to_client_sizes() {
         let avatar = process(png(840, 1200, false), None, Kind::Avatar).await.unwrap();
-        let (jpg, ext) = avatar.stable.as_ref().unwrap();
-        assert_eq!((*ext, dimensions(jpg, ImageFormat::Jpeg)), ("jpg", (256, 256)));
-        assert_eq!(dimensions(&avatar.webp, ImageFormat::WebP), (256, 256));
-        assert!(avatar.webp.len() < jpg.len(), "the WebP copy is the smaller one");
+        assert_eq!((avatar.ext, dimensions(&avatar.bytes, ImageFormat::Jpeg)), ("jpg", (256, 256)));
         let transparent = process(png(300, 300, true), None, Kind::Avatar).await.unwrap();
-        assert_eq!(transparent.stable.as_ref().unwrap().1, "png");
-        assert!(image::load_from_memory(&transparent.webp).unwrap().color().has_alpha(), "WebP keeps transparency");
+        assert_eq!((transparent.ext, dimensions(&transparent.bytes, ImageFormat::Png)), ("png", (256, 256)));
         let banner = process(png(3000, 1000, false), Some(Crop { x: 0, y: 0, w: 3000, h: 800 }), Kind::Banner).await.unwrap();
-        assert!(banner.stable.is_none(), "stable never shows banners");
-        assert_eq!(dimensions(&banner.webp, ImageFormat::WebP), (2400, 640));
+        assert_eq!((banner.ext, dimensions(&banner.bytes, ImageFormat::WebP)), ("webp", (2400, 640)));
         let small_banner = process(png(1200, 900, false), None, Kind::Banner).await.unwrap();
-        assert_eq!(dimensions(&small_banner.webp, ImageFormat::WebP), (1200, 320), "never enlarged");
+        assert_eq!(dimensions(&small_banner.bytes, ImageFormat::WebP), (1200, 320), "never enlarged");
         assert!(process(bytes::Bytes::from_static(b"GIF89a....."), None, Kind::Avatar).await.is_err());
     }
 
@@ -314,18 +306,17 @@ mod tests {
         std::fs::write(dir.join("avatars/2.png"), png(840, 1200, false)).unwrap();
         let done = process(png(300, 300, false), None, Kind::Avatar).await.unwrap();
         store(&app, 3, Kind::Avatar, done).await.unwrap();
-        let converted_at = std::fs::metadata(dir.join("avatars/3.webp")).unwrap().modified().unwrap();
+        let converted_at = std::fs::metadata(dir.join("avatars/3.jpg")).unwrap().modified().unwrap();
         let mut jpg = Vec::new();
         image::DynamicImage::ImageRgb8(image::RgbImage::new(1200, 320)).write_to(&mut Cursor::new(&mut jpg), ImageFormat::Jpeg).unwrap();
         std::fs::write(dir.join("banners/2.jpg"), jpg).unwrap();
 
         migrate(app.clone()).await;
 
-        assert_eq!(dimensions(&std::fs::read(dir.join("avatars/2.webp")).unwrap(), ImageFormat::WebP), (256, 256));
         assert_eq!(dimensions(&std::fs::read(dir.join("avatars/2.jpg")).unwrap(), ImageFormat::Jpeg), (256, 256));
-        assert!(!dir.join("avatars/2.png").exists(), "the opaque raw PNG is replaced by the stable JPEG");
+        assert!(!dir.join("avatars/2.png").exists(), "the opaque raw PNG is replaced by a JPEG");
         assert_eq!(
-            std::fs::metadata(dir.join("avatars/3.webp")).unwrap().modified().unwrap(),
+            std::fs::metadata(dir.join("avatars/3.jpg")).unwrap().modified().unwrap(),
             converted_at,
             "converted avatars are left alone"
         );

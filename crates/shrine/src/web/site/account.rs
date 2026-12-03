@@ -333,12 +333,12 @@ async fn settings(State(app): State<AppState>, Auth(s): Auth, Query(q): Query<No
     .await?;
     let banner = images::banner_url(&app, s.user.id);
     let body = html! {
-        div.account-intro { img.avatar src={ "/a/" (s.user.id) ".webp?" (app.avatar_version(s.user.id)) } width="72" height="72" alt=""; div { h1 { "Account settings" } p.muted { "Make Shrine yours, " (s.user.username) "." } } }
+        div.account-intro { img.avatar src={ "/a/" (s.user.id) "?v=" (app.avatar_version(s.user.id)) } width="72" height="72" alt=""; div { h1 { "Account settings" } p.muted { "Make Shrine yours, " (s.user.username) "." } } }
         @if let Some(saved) = q.saved { div.notice.ok role="status" { (saved) " saved." } }
         @if let Some(error) = q.error { div.notice.error role="alert" { (error) } }
         div.account-grid {
             section.card { h2 { "Avatar" } p.muted { "PNG, JPEG or WebP, up to 5 MiB. Drag and zoom to frame it." }
-                img.avatar.upload-current src={ "/a/" (s.user.id) ".webp?" (app.avatar_version(s.user.id)) } width="96" height="96" alt="Current avatar";
+                img.avatar.upload-current src={ "/a/" (s.user.id) "?v=" (app.avatar_version(s.user.id)) } width="96" height="96" alt="Current avatar";
                 (upload_form(&s, "avatar", "square"))
                 form method="post" action="/account/avatar-remove" { (fmt::csrf_field(&s)) button.secondary { "Remove avatar" } }
             }

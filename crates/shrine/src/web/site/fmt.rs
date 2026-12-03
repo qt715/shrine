@@ -219,11 +219,7 @@ pub fn avatar(user_id: i64, size: u32) -> impl Render {
     impl Render for Avatar {
         fn render_to(&self, out: &mut String) {
             // Unversioned (no app state here), so served with a short max-age and an ETag.
-            let _ = write!(
-                out,
-                r#"<img class="avatar" src="/a/{}.webp" width="{}" height="{}" loading="lazy" alt="">"#,
-                self.0, self.1, self.1
-            );
+            let _ = write!(out, r#"<img class="avatar" src="/a/{}" width="{}" height="{}" loading="lazy" alt="">"#, self.0, self.1, self.1);
         }
     }
     Avatar(user_id, size)
