@@ -77,7 +77,7 @@ pub async fn index(State(app): State<AppState>, viewer: Viewer) -> PageResult {
                 section.card.home-play { h2 { "How to play" }
                     h3 { "osu!stable" } p.muted { "Launch your client with this devserver argument:" }
                     code { "osu!.exe -devserver " (app.config.domain) }
-                    h3 { "osu!lazer" } p.muted { "Use the lazer-server launcher with this server's base URL:" }
+                    h3 { "osu!lazer (experimental)" } p.muted { "lazer needs the lazer-server launcher, which isn't publicly available yet. With it:" }
                     code { "lazer-server " (app.config.web_base()) }
                     p.muted { "Use your server account in either client. Your pp and friends come with you." }
                     a href="/register" { "Create an account →" }
