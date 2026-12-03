@@ -407,21 +407,22 @@ pub async fn recalculate_stats(db: &SqlitePool, config: &BeatmapConfig, user_id:
     };
 
     // Best score per (beatmap, client) on ranked maps for ranked score and grades.
-    let best: Vec<(i64, String, i64)> = sqlx::query_as(
-        "SELECT score, grade, max_combo FROM (
-            SELECT s.score, s.grade, s.max_combo,
-                   ROW_NUMBER() OVER (PARTITION BY s.beatmap_md5, s.client ORDER BY s.score DESC, s.id) AS rn
-            FROM scores s JOIN beatmaps b ON b.md5 = s.beatmap_md5
-            WHERE s.user_id = ? AND s.mode = ? AND s.passed = 1 AND b.status IN (1, 2, 4) AND s.unranked = 0
-         ) WHERE rn = 1",
+    let (ranked_score, max_combo, count_xh, count_x, count_sh, count_s, count_a): (i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(bs.score), 0),
+                COALESCE(MAX(bs.max_combo), 0),
+                COALESCE(SUM(bs.grade = 'XH'), 0),
+                COALESCE(SUM(bs.grade = 'X'), 0),
+                COALESCE(SUM(bs.grade = 'SH'), 0),
+                COALESCE(SUM(bs.grade = 'S'), 0),
+                COALESCE(SUM(bs.grade = 'A'), 0)
+         FROM best_scores bs
+         JOIN beatmaps b ON b.md5 = bs.beatmap_md5
+         WHERE bs.user_id = ? AND bs.mode = ? AND b.status IN (1, 2, 4)",
     )
     .bind(user_id)
     .bind(mode)
-    .fetch_all(db)
+    .fetch_one(db)
     .await?;
-    let ranked_score: i64 = best.iter().map(|(s, _, _)| s).sum();
-    let max_combo = best.iter().map(|(_, _, c)| *c).max().unwrap_or(0);
-    let count = |g: &str| best.iter().filter(|(_, grade, _)| grade == g).count() as i64;
 
     sqlx::query(
         "UPDATE user_stats SET pp = ?, accuracy = ?, ranked_score = ?, max_combo = MAX(max_combo, ?),
@@ -431,11 +432,11 @@ pub async fn recalculate_stats(db: &SqlitePool, config: &BeatmapConfig, user_id:
     .bind(accuracy)
     .bind(ranked_score)
     .bind(max_combo)
-    .bind(count("XH"))
-    .bind(count("X"))
-    .bind(count("SH"))
-    .bind(count("S"))
-    .bind(count("A"))
+    .bind(count_xh)
+    .bind(count_x)
+    .bind(count_sh)
+    .bind(count_s)
+    .bind(count_a)
     .bind(user_id)
     .bind(mode)
     .execute(db)

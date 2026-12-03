@@ -90,12 +90,16 @@ pub enum Scope {
     Country(String),
 }
 
-fn scope_sql(scope: &Scope) -> (&'static str, Option<String>) {
+fn scope_sql(scope: &Scope, alias: &str) -> (&'static str, Option<String>) {
     match scope {
         Scope::Global => ("", None),
         Scope::Mods(m) => (" AND s.mods = ?", Some(m.to_string())),
         Scope::Friends(uid) => {
-            (" AND (s.user_id = ?1x OR s.user_id IN (SELECT friend_id FROM friends WHERE user_id = ?1x))", Some(uid.to_string()))
+            if alias == "b" {
+                (" AND (b.user_id = ?1x OR b.user_id IN (SELECT friend_id FROM friends WHERE user_id = ?1x))", Some(uid.to_string()))
+            } else {
+                (" AND (s.user_id = ?1x OR s.user_id IN (SELECT friend_id FROM friends WHERE user_id = ?1x))", Some(uid.to_string()))
+            }
         }
         Scope::Country(c) => (" AND u.country = ?", Some(c.clone())),
     }
@@ -103,16 +107,32 @@ fn scope_sql(scope: &Scope) -> (&'static str, Option<String>) {
 
 /// Best score per user on a beatmap for one client family, ordered by score.
 pub async fn leaderboard(db: &SqlitePool, md5: &str, mode: u8, client: &str, scope: &Scope, limit: i64) -> Result<Vec<ScoreRow>> {
-    let (filter, arg) = scope_sql(scope);
-    // Friends filter needs the id twice; expand the placeholder marker.
+    if matches!(scope, Scope::Mods(_)) {
+        let (filter, arg) = scope_sql(scope, "s");
+        let sql = format!(
+            "SELECT * FROM (
+                {SELECT}, ROW_NUMBER() OVER (PARTITION BY s.user_id ORDER BY s.score DESC, s.id) AS rn
+                FROM scores s JOIN users u ON u.id = s.user_id
+                WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = ? AND s.passed = 1 AND s.unranked = 0 AND (u.privileges & 1) = 1{filter}
+             ) WHERE rn = 1 ORDER BY score DESC, id LIMIT ?",
+            SELECT = "SELECT s.*, u.username, u.country"
+        );
+        let mut q = sqlx::query_as::<_, ScoreRow>(AssertSqlSafe(sql)).bind(md5).bind(i64::from(mode)).bind(client);
+        if let Some(a) = &arg {
+            q = q.bind(a);
+        }
+        return Ok(q.bind(limit).fetch_all(db).await?);
+    }
+    let (filter, arg) = scope_sql(scope, "b");
     let filter = filter.replace("?1x", "?");
     let sql = format!(
-        "SELECT * FROM (
-            {SELECT}, ROW_NUMBER() OVER (PARTITION BY s.user_id ORDER BY s.score DESC, s.id) AS rn
-            FROM scores s JOIN users u ON u.id = s.user_id
-            WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = ? AND s.passed = 1 AND s.unranked = 0 AND (u.privileges & 1) = 1{filter}
-         ) WHERE rn = 1 ORDER BY score DESC, id LIMIT ?",
-        SELECT = "SELECT s.*, u.username, u.country"
+        "SELECT s.*, u.username, u.country
+         FROM best_scores b
+         JOIN users u ON u.id = b.user_id
+         JOIN scores s ON s.id = b.score_id
+         WHERE b.beatmap_md5 = ? AND b.mode = ? AND b.client = ? AND (u.privileges & 1) = 1{filter}
+         ORDER BY b.score DESC, b.score_id ASC
+         LIMIT ?"
     );
     let mut q = sqlx::query_as::<_, ScoreRow>(AssertSqlSafe(sql)).bind(md5).bind(i64::from(mode)).bind(client);
     if let Some(a) = &arg {
@@ -124,6 +144,13 @@ pub async fn leaderboard(db: &SqlitePool, md5: &str, mode: u8, client: &str, sco
     Ok(q.bind(limit).fetch_all(db).await?)
 }
 
+#[derive(FromRow)]
+struct PersonalBestRow {
+    #[sqlx(flatten)]
+    score: ScoreRow,
+    pb_rank: i64,
+}
+
 /// A user's best score on a map and its leaderboard position.
 pub async fn personal_best(
     db: &SqlitePool,
@@ -133,26 +160,54 @@ pub async fn personal_best(
     user_id: i64,
     mods: Option<u32>,
 ) -> Result<Option<(ScoreRow, i64)>> {
-    let mods_filter = if mods.is_some() { " AND s.mods = ?" } else { "" };
+    if mods.is_none() {
+        let row: Option<PersonalBestRow> = sqlx::query_as(
+            "SELECT s.*, u.username, u.country,
+                (SELECT COUNT(*) + 1 FROM best_scores r JOIN users ru ON ru.id = r.user_id
+                 WHERE r.beatmap_md5 = b.beatmap_md5 AND r.mode = b.mode AND r.client = b.client
+                   AND (ru.privileges & 1) = 1 AND r.user_id != b.user_id AND r.score > b.score) AS pb_rank
+             FROM best_scores b
+             JOIN scores s ON s.id = b.score_id
+             JOIN users u ON u.id = b.user_id
+             WHERE b.beatmap_md5 = ? AND b.mode = ? AND b.client = ? AND b.user_id = ?",
+        )
+        .bind(md5)
+        .bind(i64::from(mode))
+        .bind(client)
+        .bind(user_id)
+        .fetch_optional(db)
+        .await?;
+        return Ok(row.map(|r| (r.score, r.pb_rank)));
+    }
+    let m = mods.unwrap();
     let sql = format!(
-        "{SELECT} WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = ? AND s.user_id = ? AND s.passed = 1 AND s.unranked = 0{mods_filter}
+        "{SELECT} WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = ? AND s.user_id = ? AND s.passed = 1 AND s.unranked = 0 AND s.mods = ?
          ORDER BY s.score DESC, s.id LIMIT 1"
     );
-    let mut q = sqlx::query_as::<_, ScoreRow>(AssertSqlSafe(sql)).bind(md5).bind(i64::from(mode)).bind(client).bind(user_id);
-    if let Some(m) = mods {
-        q = q.bind(i64::from(m));
-    }
-    let Some(best) = q.fetch_optional(db).await? else { return Ok(None) };
-    let sql = format!(
+    let Some(best) = sqlx::query_as::<_, ScoreRow>(AssertSqlSafe(sql))
+        .bind(md5)
+        .bind(i64::from(mode))
+        .bind(client)
+        .bind(user_id)
+        .bind(i64::from(m))
+        .fetch_optional(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let (rank,): (i64,) = sqlx::query_as(
         "SELECT COUNT(DISTINCT s.user_id) + 1 FROM scores s JOIN users u ON u.id = s.user_id
          WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = ? AND s.passed = 1 AND s.unranked = 0 AND (u.privileges & 1) = 1
-           AND s.user_id != ? AND s.score > ?{mods_filter}"
-    );
-    let mut q = sqlx::query_as::<_, (i64,)>(AssertSqlSafe(sql)).bind(md5).bind(i64::from(mode)).bind(client).bind(user_id).bind(best.score);
-    if let Some(m) = mods {
-        q = q.bind(i64::from(m));
-    }
-    let (rank,) = q.fetch_one(db).await?;
+           AND s.user_id != ? AND s.score > ? AND s.mods = ?",
+    )
+    .bind(md5)
+    .bind(i64::from(mode))
+    .bind(client)
+    .bind(user_id)
+    .bind(best.score)
+    .bind(i64::from(m))
+    .fetch_one(db)
+    .await?;
     Ok(Some((best, rank)))
 }
 
@@ -459,5 +514,43 @@ mod tests {
         let (unranked, pp) = state().await;
         assert!(!unranked && pp > 0.0, "re-scored play: unranked={unranked} pp={pp}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn best_scores_triggers_stay_in_sync_across_insert_update_delete() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        for sql in [
+            "INSERT INTO users (id, username, username_safe, email, password_hash, country, created_at, last_seen) VALUES (2, 'a', 'a', 'a@x', '*', 'DE', 0, 0)",
+            "INSERT INTO users (id, username, username_safe, email, password_hash, country, created_at, last_seen) VALUES (3, 'b', 'b', 'b@x', '*', 'US', 0, 0)",
+            "INSERT INTO scores (id, user_id, beatmap_id, beatmap_md5, mode, client, score, max_combo, n300, n100, n50, ngeki, nkatu, nmiss, mods, accuracy, grade, perfect, passed, pp, unranked, created_at)
+             VALUES (1, 2, 1, 'm', 0, 'stable', 1000, 10, 10, 0, 0, 0, 0, 0, 0, 1.0, 'S', 0, 1, 50.0, 0, 10)",
+            // Higher score replaces lower; equal score with larger id does not replace smaller id.
+            "INSERT INTO scores (id, user_id, beatmap_id, beatmap_md5, mode, client, score, max_combo, n300, n100, n50, ngeki, nkatu, nmiss, mods, accuracy, grade, perfect, passed, pp, unranked, created_at)
+             VALUES (2, 2, 1, 'm', 0, 'stable', 2000, 20, 20, 0, 0, 0, 0, 0, 0, 1.0, 'X', 0, 1, 80.0, 0, 20)",
+            "INSERT INTO scores (id, user_id, beatmap_id, beatmap_md5, mode, client, score, max_combo, n300, n100, n50, ngeki, nkatu, nmiss, mods, accuracy, grade, perfect, passed, pp, unranked, created_at)
+             VALUES (3, 2, 1, 'm', 0, 'stable', 2000, 20, 20, 0, 0, 0, 0, 0, 0, 1.0, 'A', 0, 1, 80.0, 0, 30)",
+            // Unranked higher score must be ignored.
+            "INSERT INTO scores (id, user_id, beatmap_id, beatmap_md5, mode, client, score, max_combo, n300, n100, n50, ngeki, nkatu, nmiss, mods, accuracy, grade, perfect, passed, pp, unranked, created_at)
+             VALUES (4, 2, 1, 'm', 0, 'stable', 9999, 20, 20, 0, 0, 0, 0, 0, 128, 1.0, 'X', 0, 1, 0.0, 1, 40)",
+            "INSERT INTO scores (id, user_id, beatmap_id, beatmap_md5, mode, client, score, max_combo, n300, n100, n50, ngeki, nkatu, nmiss, mods, accuracy, grade, perfect, passed, pp, unranked, created_at)
+             VALUES (5, 3, 1, 'm', 0, 'stable', 3000, 30, 30, 0, 0, 0, 0, 0, 0, 1.0, 'S', 0, 1, 90.0, 0, 50)",
+        ] {
+            sqlx::query(sql).execute(&db).await.unwrap();
+        }
+        let lb = leaderboard(&db, "m", 0, STABLE, &Scope::Global, 50).await.unwrap();
+        assert_eq!(lb.iter().map(|s| (s.user_id, s.id, s.score)).collect::<Vec<_>>(), vec![(3, 5, 3000), (2, 2, 2000)]);
+        let (pb, rank) = personal_best(&db, "m", 0, STABLE, 2, None).await.unwrap().unwrap();
+        assert_eq!((pb.id, rank), (2, 2));
+
+        // Unranking score 2 promotes score 3 (same 2000); deleting score 3 promotes score 1 (1000).
+        sqlx::query("UPDATE scores SET unranked = 1 WHERE id = 2").execute(&db).await.unwrap();
+        assert_eq!(personal_best(&db, "m", 0, STABLE, 2, None).await.unwrap().unwrap().0.id, 3);
+        sqlx::query("DELETE FROM scores WHERE id = 3").execute(&db).await.unwrap();
+        assert_eq!(personal_best(&db, "m", 0, STABLE, 2, None).await.unwrap().unwrap().0.id, 1);
+        // Re-ranking score 4 makes user 2 #1.
+        sqlx::query("UPDATE scores SET unranked = 0 WHERE id = 4").execute(&db).await.unwrap();
+        let (pb, rank) = personal_best(&db, "m", 0, STABLE, 2, None).await.unwrap().unwrap();
+        assert_eq!((pb.id, rank), (4, 1));
     }
 }

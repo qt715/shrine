@@ -217,9 +217,14 @@ async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>
     if mode != selected.mode && selected.mode != 0 {
         return Err(SiteError::BadRequest("Only osu!standard difficulties can be converted to another game mode.".into()));
     }
-    let stable: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scores s JOIN users u ON u.id=s.user_id WHERE s.beatmap_md5=? AND s.mode=? AND s.client='stable' AND s.passed=1 AND s.unranked=0 AND (u.privileges & 1)=1")
-        .bind(&selected.md5).bind(mode).fetch_one(&app.db).await?;
-    let client = q.client.as_deref().unwrap_or(if stable > 0 { scores::STABLE } else { scores::LAZER });
+    let has_stable: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM best_scores b JOIN users u ON u.id=b.user_id WHERE b.beatmap_md5=? AND b.mode=? AND b.client='stable' AND (u.privileges & 1)=1)",
+    )
+    .bind(&selected.md5)
+    .bind(mode)
+    .fetch_one(&app.db)
+    .await?;
+    let client = q.client.as_deref().unwrap_or(if has_stable { scores::STABLE } else { scores::LAZER });
     if !matches!(client, scores::STABLE | scores::LAZER) {
         return Err(SiteError::BadRequest("Unknown score client.".into()));
     }
