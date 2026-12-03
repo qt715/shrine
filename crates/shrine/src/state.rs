@@ -149,7 +149,17 @@ pub async fn open_db(config: &Config) -> Result<SqlitePool> {
         .busy_timeout(std::time::Duration::from_secs(10))
         .log_slow_statements(log::LevelFilter::Warn, std::time::Duration::from_millis(250));
     let db = SqlitePoolOptions::new().max_connections(4).connect_with(options).await?;
+    // sqlx reads the applied migrations before taking any SQLite lock, so two processes
+    // starting on a new database (the service and a `shrine user add`) would both apply them.
+    let lock_path = config.data_path("shrine.db.migrate-lock");
+    let lock = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+        let file = std::fs::File::create(&lock_path).with_context(|| format!("creating {}", lock_path.display()))?;
+        file.lock()?;
+        Ok(file)
+    })
+    .await??;
     sqlx::migrate!("./migrations").run(&db).await.context("running database migrations")?;
+    drop(lock);
     // Refreshes the planner's statistics where they went stale; cheap when nothing changed.
     sqlx::query("PRAGMA optimize=0x10002").execute(&db).await?;
     Ok(db)
