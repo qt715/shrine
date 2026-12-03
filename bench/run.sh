@@ -59,5 +59,8 @@ run web-beatmap -H "$H" "$U/beatmapsets/$SET?b=$MAP"
 run failed-logins -m POST -H "$H" -T application/x-www-form-urlencoded \
   -d 'grant_type=password&username=Bench&password=wrong&client_id=5&client_secret=x&scope=*' $U/oauth/token
 python3 "$ROOT/bench/submit.py" $U "$TOKEN" "$RUN/data/osu" | tee -a "$OUT"
-printf '%-20s %s MiB\n' peak-rss "$(( $(awk '/VmHWM/{print $2}' /proc/$PID/status) / 1024 ))" | tee -a "$OUT"
+# Peak RSS includes the memory-mapped database, counted once per connection; RssAnon is
+# Shrine's own memory.
+printf '%-20s %s MiB (own memory now %s MiB)\n' peak-rss "$(( $(awk '/VmHWM/{print $2}' /proc/$PID/status) / 1024 ))" \
+  "$(( $(awk '/RssAnon/{print $2}' /proc/$PID/status) / 1024 ))" | tee -a "$OUT"
 if grep -q 'mirror failed\|127.0.0.1:9' "$LOG"; then echo "warning: the server tried to reach the beatmap mirror; see $LOG" | tee -a "$OUT"; fi

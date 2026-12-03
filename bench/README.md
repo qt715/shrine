@@ -19,40 +19,54 @@ GCP e2-micro: 2 vCPUs that share 0.25 of a core sustained (bursting higher), 1 G
 2. Little CPU per request, since sustained CPU is a quarter core. Throughput on two dedicated cores is a proxy; per-request CPU time is the real cost. To emulate the quota: `systemd-run --user --scope -p CPUQuota=25% -p MemoryMax=1G bench/run.sh …`.
 3. Latency of what players wait on: stable song select (`stable-getscores`), lazer leaderboards, score submission, bancho polling.
 
-## Results on 2026-12-03 (`e11a6ed`, Ryzen 9 9950X3D, server on 2 cores)
+## Results on 2026-12-03 (Ryzen 9 9950X3D, server on 2 cores)
 
 | Endpoint | req/s | p50 | p99 |
 |---|---|---|---|
-| bancho-poll | 156,035 | 0.1 ms | 0.3 ms |
-| stable-getscores | 1,692 | 9.1 ms | 14.9 ms |
-| lazer-leaderboard | 1,480 | 10.6 ms | 17.3 ms |
-| lazer-me | 137 | 116 ms | 149 ms |
-| web-home | 67,249 | 0.2 ms | 0.6 ms |
-| web-rankings | 1,305 | 12 ms | 19 ms |
-| web-profile | 83 | 185 ms | 283 ms |
-| web-beatmap | 1,549 | 10 ms | 16 ms |
-| failed-logins (401s, Argon2id) | 205 | 77 ms | 100 ms |
-| score-submit (sequential) | | 14.8 ms | p90 15.9 ms |
+| bancho-poll | 197,084 | 0 ms | 0.2 ms |
+| stable-getscores | 10,608 | 1.5 ms | 2.3 ms |
+| lazer-leaderboard | 7,045 | 2.0 ms | 3.7 ms |
+| lazer-me | 5,150 | 3.0 ms | 5.0 ms |
+| web-home | 75,184 | 0.1 ms | 0.3 ms |
+| web-rankings | 15,148 | 0.9 ms | 1.6 ms |
+| web-profile | 3,649 | 4.1 ms | 6.8 ms |
+| web-beatmap | 6,981 | 2.1 ms | 3.8 ms |
+| failed-logins (401s, Argon2id) | 225 | 71 ms | 74 ms |
+| score-submit (sequential) | | 2.7 ms | p90 6.7 ms |
 
-Peak RSS over the whole run: 214 MiB.
+Peak RSS 282 MiB, most of it the memory-mapped database counted once per connection; Shrine's own memory (RssAnon) was 77 MiB at the end.
 
-## On a real e2-micro (2026-12-03, v0.1.0, us-east1-b, Debian 12)
+These closed-loop numbers are fair only because client and server share a machine. From farther away, 16 clients that each wait for an answer measure the round trip instead (16 / 38 ms ≈ 420 req/s), whatever the server does.
 
-The same synthetic dataset on a GCP e2-micro, behind Caddy with Let's Encrypt, driven over the internet from ~35 ms away with 16 concurrent clients for 20 s per endpoint. CPU is Shrine's own user+system time per request; the e2-micro's shared cores are roughly 5–10× slower per request than the desktop numbers above, and long runs exhaust its burst credits.
+## A deployed server: `remote.sh`
 
-| Endpoint | req/s | p50 | p99 | Shrine CPU/req | Caddy CPU/req |
+`bench/remote.sh` drives a deployed bench instance (behind its reverse proxy) from a load generator in the same zone, with open-loop request rates and latency correction, and reads the server's and proxy's CPU time over SSH. See the comment at its top for setup. On a GCP e2-micro (2026-12-03, us-east1-b, Caddy, load from a second VM 1.4 ms away, `BASELINE_CORES=0.25`):
+
+| Endpoint | Shrine CPU/req | Caddy CPU/req | sustained on 0.25 core | p50 | p99 |
 |---|---|---|---|---|---|
-| bancho-poll | 392 | 38 ms | 52 ms | 0.1 ms | 0.4 ms |
-| stable-getscores | 287 | 50 ms | 74 ms | 2.2 ms | 0.5 ms |
-| lazer-leaderboard | 88 | 104 ms | 523 ms | 11 ms | 2.0 ms |
-| lazer-me | 104 | 195 ms | 267 ms | 9.6 ms | 2.3 ms |
-| web-home | 271 | 55 ms | 73 ms | 0.2 ms | 0.5 ms |
-| web-rankings | 145 | 60 ms | 263 ms | 5.0 ms | 1.3 ms |
-| web-profile | 31 | 508 ms | 1.3 s | 49 ms | 4.3 ms |
-| web-beatmap | 52 | 255 ms | 1.2 s | 26 ms | 4.0 ms |
-| failed-logins (throttled after 40) | 393 | 38 ms | 46 ms | 0.2 ms | 0.4 ms |
+| bancho-poll | 0.24 ms | 0.85 ms | 230 req/s | 2.0 ms | 4.9 ms |
+| stable-getscores | 2.0 ms | 1.2 ms | 78 req/s | 3.5 ms | 7.2 ms |
+| lazer-leaderboard | 2.4 ms | 1.3 ms | 69 req/s | 4.0 ms | 6.6 ms |
+| lazer-me | 2.1 ms | 1.1 ms | 79 req/s | 3.9 ms | 7.1 ms |
+| web-home | 0.47 ms | 1.1 ms | 160 req/s | 2.3 ms | 5.8 ms |
+| web-rankings | 1.4 ms | 1.2 ms | 94 req/s | 3.2 ms | 5.8 ms |
+| web-profile | 4.3 ms | 1.4 ms | 44 req/s | 6.0 ms | 10.6 ms |
+| web-beatmap | 2.3 ms | 1.2 ms | 70 req/s | 4.2 ms | 8.4 ms |
+| failed-logins (throttled) | 0.30 ms | 0.83 ms | 220 req/s | 1.8 ms | 3.6 ms |
 
-Shrine's peak RSS was 83 MiB (40 MiB afterwards); the VM had ~560 MiB available throughout.
+## Profiling: `profile.sh`
+
+`bench/profile.sh <binary> <endpoint>` loads one endpoint and reads the server's hardware counters with `perf stat`; `record` instead of `stat` samples cycles for `perf report`. Per request, before and after the SQLite and allocator changes of 2026-12-03 (same machine, server on 2 cores):
+
+| Endpoint | Instructions | IPC | Branch misses | L1d misses |
+|---|---|---|---|---|
+| stable-getscores | 2.02M → 1.48M | 2.16 → 2.62 | 0.93% → 0.47% | 4.10% → 2.20% |
+| lazer-leaderboard | 4.01M → 2.85M | 2.29 → 2.76 | 0.89% → 0.47% | 3.78% → 2.03% |
+| web-rankings | 1.64M → 1.24M | 1.61 → 2.92 | 0.53% → 0.28% | 2.78% → 2.28% |
+| web-profile | 10.9M → 5.78M | 1.34 → 2.84 | 1.21% → 0.55% | 3.98% → 2.12% |
+| web-beatmap | 3.82M → 2.22M | 1.74 → 2.62 | 1.01% → 0.50% | 3.26% → 2.32% |
+
+Most of the gain is IPC, not instruction count: a fifth of the cycles went to uncontended mutexes (SQLite's memory statistics and shared page cache, glibc's allocator arenas), whose atomic instructions stall the pipeline.
 
 ## Rules for optimisation work
 
