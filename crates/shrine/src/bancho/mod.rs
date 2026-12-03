@@ -23,7 +23,7 @@ pub use handlers::leave_match_and_spectating;
 pub async fn handle(State(app): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     match headers.get("osu-token").and_then(|v| v.to_str().ok()) {
         Some(token) => poll(&app, token, &body).await,
-        None => login(&app, &headers, &body).await,
+        None => login(&app, &body).await,
     }
 }
 
@@ -45,7 +45,7 @@ fn login_failure(code: i32, message: Option<&str>) -> Response {
     reply("no", body)
 }
 
-async fn login(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Response {
+async fn login(app: &AppState, body: &[u8]) -> Response {
     let Some(req) = std::str::from_utf8(body).ok().and_then(LoginRequest::parse) else {
         return login_failure(login_reply::ERROR, None);
     };
@@ -67,7 +67,7 @@ async fn login(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Response {
     }
     match start_session(app, &user, &req).await {
         Ok((token, body)) => {
-            let ip = crate::config::client_ip(&app.config, headers, None).map_or_else(|| "direct".to_owned(), |ip| ip.to_string());
+            let ip = crate::web::client_ip().map_or_else(|| "direct".to_owned(), |ip| ip.to_string());
             tracing::info!(user = %user.username, version = %req.osu_version, %ip, "stable login");
             reply(&token, body)
         }

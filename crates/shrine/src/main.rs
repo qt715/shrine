@@ -16,6 +16,7 @@ mod scores;
 mod scoring;
 mod signalr;
 mod state;
+mod throttle;
 mod users;
 mod web;
 

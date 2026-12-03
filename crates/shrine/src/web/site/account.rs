@@ -1,15 +1,13 @@
 //! Website identity and self-service account settings.
-use std::{collections::HashMap, net::SocketAddr, sync::LazyLock};
 
 use axum::{
     Form, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, Multipart, Query, State},
+    extract::{DefaultBodyLimit, Multipart, Query, State},
     http::{HeaderMap, header},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use maud::{Markup, html};
-use parking_lot::Mutex;
 use serde::Deserialize;
 
 use super::session::FormToken;
@@ -92,43 +90,16 @@ struct Login {
     form_token: String,
 }
 
-// Separate name/IP buckets; a window starts at the first failure, never at each retry.
-static FAILURES: LazyLock<Mutex<HashMap<String, (i64, u32)>>> = LazyLock::new(Default::default);
-fn throttled(keys: &[String], failure: bool) -> bool {
-    let now = now();
-    let mut entries = FAILURES.lock();
-    entries.retain(|_, (start, _)| now - *start < 900);
-    if keys.iter().any(|key| entries.get(key).is_some_and(|(_, count)| *count >= 8)) {
-        return true;
-    }
-    if failure {
-        for key in keys {
-            entries.entry(key.clone()).or_insert((now, 0)).1 += 1;
-        }
-    }
-    false
-}
-
-async fn login(
-    State(app): State<AppState>,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-    Form(form): Form<Login>,
-) -> Result<Response, SiteError> {
+async fn login(State(app): State<AppState>, headers: HeaderMap, Form(form): Form<Login>) -> Result<Response, SiteError> {
     FormToken::check(&headers, &form.form_token)?;
-    let mut keys = vec![format!("name:{}", users::safe_name(&form.username))];
-    let peer = peer.map(|axum::Extension(ConnectInfo(peer))| peer);
-    if let Some(ip) = crate::config::client_ip(&app.config, &headers, peer) {
-        keys.push(format!("ip:{ip}"));
-    }
-    let blocked = throttled(&keys, false);
-    if !blocked {
-        if let Some(user) = app.auth.login(&app.db, &form.username, &crypto::md5_hex(&form.password)).await?.filter(users::User::can_login)
-        {
-            let cookie = session::start(&app, user.id, agent(&headers)).await?;
-            return Ok(([(header::SET_COOKIE, cookie)], Redirect::to(safe_next(&form.next))).into_response());
-        }
-        throttled(&keys, true);
+    // `AuthCache::login` counts failures and refuses blocked clients; checked here first only to
+    // tell the player why.
+    let blocked = crate::throttle::LOGINS.blocked(&crate::throttle::login_keys(crate::web::client_ip(), &form.username));
+    if !blocked
+        && let Some(user) = app.auth.login(&app.db, &form.username, &crypto::md5_hex(&form.password)).await?.filter(users::User::can_login)
+    {
+        let cookie = session::start(&app, user.id, agent(&headers)).await?;
+        return Ok(([(header::SET_COOKIE, cookie)], Redirect::to(safe_next(&form.next))).into_response());
     }
     let message = if blocked {
         "Too many attempts. Please try again after 15 minutes."
@@ -207,6 +178,8 @@ async fn register(State(app): State<AppState>, headers: HeaderMap, Form(mut f): 
         Some("That username is already taken.")
     } else if sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users WHERE email = ?").bind(&f.email).fetch_one(&app.db).await? > 0 {
         Some("That email is already in use.")
+    } else if crate::throttle::REGISTRATIONS.blocked(&crate::throttle::registration_keys(crate::web::client_ip())) {
+        Some("Too many accounts were created from your network recently. Please try again later.")
     } else {
         None
     };
@@ -216,6 +189,7 @@ async fn register(State(app): State<AppState>, headers: HeaderMap, Form(mut f): 
         return Ok(token.apply((axum::http::StatusCode::BAD_REQUEST, page)));
     }
     let id = users::create(&app.db, &f.username, &f.email, &f.password, &f.country).await?;
+    crate::throttle::REGISTRATIONS.record(&crate::throttle::registration_keys(crate::web::client_ip()));
     let cookie = session::start(&app, id, agent(&headers)).await?;
     Ok(([(header::SET_COOKIE, cookie)], Redirect::to(&format!("/users/{id}"))).into_response())
 }

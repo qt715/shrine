@@ -46,6 +46,10 @@ pub async fn register(State(app): State<AppState>, form: FormFields) -> Response
     if let Err(e) = users::validate_password(&password) {
         password_errors.push(e.to_owned());
     }
+    let keys = crate::throttle::registration_keys(crate::web::client_ip());
+    if crate::throttle::REGISTRATIONS.blocked(&keys) {
+        name_errors.push("Too many accounts were created from your network recently. Please try again later.".to_owned());
+    }
     if !(name_errors.is_empty() && email_errors.is_empty() && password_errors.is_empty()) {
         let body = json!({"form_error": {"user": {"username": name_errors, "user_email": email_errors, "password": password_errors}}});
         return (StatusCode::BAD_REQUEST, Json(body)).into_response();
@@ -55,6 +59,7 @@ pub async fn register(State(app): State<AppState>, form: FormFields) -> Response
     }
     match users::create(&app.db, &username, &email, &password, "XX").await {
         Ok(id) => {
+            crate::throttle::REGISTRATIONS.record(&keys);
             tracing::info!(user = %username, id, "registered");
             "ok".into_response()
         }

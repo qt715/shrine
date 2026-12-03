@@ -216,15 +216,22 @@ impl AuthCache {
         ok
     }
 
-    /// Looks up `name` and checks its password md5. `None` on any failure. A pre-Argon2id
+    /// Looks up `name` and checks its password md5. `None` on any failure, including when the
+    /// client has failed too often recently (see [`crate::throttle::login_keys`]). A pre-Argon2id
     /// hash is replaced once the password is known to be right.
     pub async fn login(&self, db: &SqlitePool, name: &str, password_md5: &str) -> Result<Option<User>> {
-        let Some(mut user) = by_name(db, name).await? else {
-            return Ok(None);
-        };
-        if !self.verify(&user, password_md5).await {
+        let keys = crate::throttle::login_keys(crate::web::client_ip(), name);
+        if crate::throttle::LOGINS.blocked(&keys) {
             return Ok(None);
         }
+        let user = match by_name(db, name).await? {
+            Some(user) if self.verify(&user, password_md5).await => user,
+            _ => {
+                crate::throttle::LOGINS.record(&keys);
+                return Ok(None);
+            }
+        };
+        let mut user = user;
         if crypto::needs_rehash(&user.password_hash) {
             let hash = hash_password(password_md5).await?;
             sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(&hash).bind(user.id).execute(db).await?;

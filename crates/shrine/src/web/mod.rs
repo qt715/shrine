@@ -20,12 +20,19 @@ use crate::state::AppState;
 tokio::task_local! {
     /// `scheme://host[:port]` the current web/API request was addressed to.
     static REQUEST_BASE: String;
+    /// The current request's client address (see [`crate::config::client_ip`]).
+    static CLIENT_IP: Option<std::net::IpAddr>;
 }
 
 /// Public base URL for links in API responses: the host the client used
 /// (lazer may be pointed at a plain-HTTP port), else the configured one.
 pub fn base_url(config: &Config) -> String {
     REQUEST_BASE.try_with(Clone::clone).unwrap_or_else(|_| config.web_base())
+}
+
+/// The client address of the request being handled; `None` outside requests (CLI, tests).
+pub fn client_ip() -> Option<std::net::IpAddr> {
+    CLIENT_IP.try_with(|ip| *ip).ok().flatten()
 }
 
 /// `tls` tells handlers which scheme this listener serves.
@@ -44,6 +51,7 @@ pub fn router(app: AppState, tls: bool) -> Router {
         .with_state(app.clone());
 
     let domain = app.config.domain.clone();
+    let config = app.config.clone();
     Router::new().fallback(move |mut req: Request| {
         // lazer requests some routes with a trailing slash (`me/`, `users/1/`).
         let path = req.uri().path();
@@ -72,9 +80,12 @@ pub fn router(app: AppState, tls: bool) -> Router {
         let scheme = if tls || forwarded_tls { "https" } else { "http" };
         let is_web = !is_bancho && sub != "a" && sub != "b" && !raw_host.is_empty();
         let base = format!("{scheme}://{raw_host}");
+        let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
+        let ip = crate::config::client_ip(&config, req.headers(), peer);
         async move {
             let fut = target.oneshot(req);
-            if is_web { REQUEST_BASE.scope(base, fut).await.into_response() } else { fut.await.into_response() }
+            let fut = async move { if is_web { REQUEST_BASE.scope(base, fut).await.into_response() } else { fut.await.into_response() } };
+            CLIENT_IP.scope(ip, fut).await
         }
     })
 }
