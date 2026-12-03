@@ -99,8 +99,24 @@ pub fn validate_password(password: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Password hashes computed at once. Each Argon2id run takes 19 MiB, and failed logins aren't
+/// cached, so without a bound a burst of 64 wrong passwords used 1.3 GiB: more than a small VPS has.
+static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Runs a password hash or check on the blocking pool, at most [`HASHING`] at a time.
+async fn hashing<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    let _permit = HASHING.acquire().await?;
+    Ok(tokio::task::spawn_blocking(work).await?)
+}
+
+/// Argon2id hash of a password md5 (see [`crypto::hash_password_md5`]).
+pub async fn hash_password(password_md5: &str) -> Result<String> {
+    let md5 = password_md5.to_owned();
+    hashing(move || crypto::hash_password_md5(&md5)).await?
+}
+
 pub async fn create(db: &SqlitePool, username: &str, email: &str, password_plain: &str, country: &str) -> Result<i64> {
-    let hash = crypto::hash_password_md5(&crypto::md5_hex(password_plain))?;
+    let hash = hash_password(&crypto::md5_hex(password_plain)).await?;
     let now = chrono::Utc::now().timestamp();
     let id = sqlx::query(
         "INSERT INTO users (username, username_safe, email, password_hash, country, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -139,7 +155,7 @@ impl AuthCache {
         }
         let hash = user.password_hash.clone();
         let candidate = md5.clone();
-        let ok = tokio::task::spawn_blocking(move || crypto::verify_password_md5(&candidate, &hash)).await.unwrap_or(false);
+        let ok = hashing(move || crypto::verify_password_md5(&candidate, &hash)).await.unwrap_or(false);
         if ok {
             self.verified.insert(user.id, (user.password_hash.clone(), md5));
         }
@@ -156,8 +172,7 @@ impl AuthCache {
             return Ok(None);
         }
         if crypto::needs_rehash(&user.password_hash) {
-            let md5 = password_md5.to_owned();
-            let hash = tokio::task::spawn_blocking(move || crypto::hash_password_md5(&md5)).await??;
+            let hash = hash_password(password_md5).await?;
             sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(&hash).bind(user.id).execute(db).await?;
             self.verified.insert(user.id, (hash.clone(), password_md5.to_ascii_lowercase()));
             user.password_hash = hash;

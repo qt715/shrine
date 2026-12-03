@@ -293,12 +293,12 @@ pub async fn user_scores(
         "recent" => recent.as_str(),
         "best" => {
             "AND s.passed=1 AND s.pp>0 AND s.unranked=0
-            AND NOT EXISTS(SELECT 1 FROM scores x WHERE x.user_id=s.user_id AND x.beatmap_id=s.beatmap_id
-            AND x.mode=s.mode AND x.passed=1 AND x.unranked=0 AND (x.pp>s.pp OR (x.pp=s.pp AND x.id>s.id)))"
+            AND NOT EXISTS(SELECT 1 FROM scores x WHERE x.user_id=s.user_id AND x.mode=s.mode
+            AND x.beatmap_md5=s.beatmap_md5 AND x.passed=1 AND x.unranked=0 AND (x.pp>s.pp OR (x.pp=s.pp AND x.id>s.id)))"
         }
         "firsts" => {
             "AND s.passed=1 AND s.unranked=0 AND s.client='lazer'
-            AND NOT EXISTS(SELECT 1 FROM scores x WHERE x.beatmap_id=s.beatmap_id AND x.mode=s.mode
+            AND NOT EXISTS(SELECT 1 FROM scores x WHERE x.beatmap_md5=s.beatmap_md5 AND x.mode=s.mode
             AND x.client=s.client AND x.passed=1 AND x.unranked=0 AND (x.score>s.score OR (x.score=s.score AND x.id<s.id)))"
         }
         "pinned" => "AND EXISTS(SELECT 1 FROM lazer_pins p WHERE p.user_id=s.user_id AND p.score_id=s.id)",

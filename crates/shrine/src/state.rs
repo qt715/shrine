@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use sqlx::ConnectOptions;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
@@ -74,9 +75,15 @@ pub async fn open_db(config: &Config) -> Result<SqlitePool> {
         .filename(config.data_path("shrine.db"))
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
+        // With WAL, NORMAL can only lose the last commits on power loss, never corrupt, and
+        // saves an fsync per write: those are slow on small VPS disks.
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
         .foreign_keys(true)
-        .busy_timeout(std::time::Duration::from_secs(10));
+        .busy_timeout(std::time::Duration::from_secs(10))
+        .log_slow_statements(log::LevelFilter::Warn, std::time::Duration::from_millis(250));
     let db = SqlitePoolOptions::new().max_connections(8).connect_with(options).await?;
     sqlx::migrate!("./migrations").run(&db).await.context("running database migrations")?;
+    // Refreshes the planner's statistics where they went stale; cheap when nothing changed.
+    sqlx::query("PRAGMA optimize=0x10002").execute(&db).await?;
     Ok(db)
 }

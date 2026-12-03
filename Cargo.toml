@@ -7,3 +7,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.100"
+
+[profile.release]
+# One codegen unit and cross-crate inlining: a smaller, faster binary for small servers.
+codegen-units = 1
+lto = "fat"
+strip = true

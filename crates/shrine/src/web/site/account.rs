@@ -366,7 +366,7 @@ async fn update_inner(app: &AppState, s: &SessionUser, section: &str, f: Update)
                 if f.value != f.confirm {
                     return Err(SiteError::BadRequest("Passwords do not match.".into()));
                 }
-                let hash = crypto::hash_password_md5(&crypto::md5_hex(&f.value))?;
+                let hash = users::hash_password(&crypto::md5_hex(&f.value)).await?;
                 sqlx::query("UPDATE users SET password_hash=? WHERE id=?").bind(hash).bind(s.user.id).execute(&app.db).await?;
                 session::end_others(app, s.user.id, Some(s)).await?;
                 revoke_oauth(app, s.user.id).await?;

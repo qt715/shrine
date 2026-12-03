@@ -19,6 +19,11 @@ mod state;
 mod users;
 mod web;
 
+// musl's allocator (the static release build) is ~30% slower on Shrine's request mix and
+// holds more memory; mimalloc is faster on both libcs and returns memory to the OS.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -212,7 +217,7 @@ async fn user_command(config: Config, cmd: UserCommand) -> Result<()> {
             let user = find(&username).await?;
             let password = password_arg(password)?;
             users::validate_password(&password).map_err(anyhow::Error::msg)?;
-            let hash = crypto::hash_password_md5(&crypto::md5_hex(&password))?;
+            let hash = crate::users::hash_password(&crypto::md5_hex(&password)).await?;
             sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash).bind(user.id).execute(&db).await?;
             sqlx::query("DELETE FROM oauth_tokens WHERE user_id = ?").bind(user.id).execute(&db).await?;
             println!("password changed for {}", user.username);

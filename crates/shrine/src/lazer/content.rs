@@ -404,7 +404,7 @@ pub(super) async fn profile_counts(app: &AppState, user: i64, mode: u8, value: &
     for (field, sql) in [
         ("favourite_beatmapset_count", "SELECT COUNT(*) FROM lazer_favourites WHERE user_id=?"),
         ("comments_count", "SELECT COUNT(*) FROM lazer_comments WHERE user_id=? AND deleted_at IS NULL"),
-        ("beatmap_playcounts_count", "SELECT COUNT(DISTINCT beatmap_id) FROM scores WHERE user_id=?"),
+        ("beatmap_playcounts_count", "SELECT COUNT(DISTINCT beatmap_md5) FROM scores WHERE user_id=?"),
     ] {
         value[field] = json!(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql)).bind(user).fetch_one(&app.db).await?);
     }
@@ -415,10 +415,10 @@ pub(super) async fn profile_counts(app: &AppState, user: i64, mode: u8, value: &
         ("scores_pinned_count", "EXISTS(SELECT 1 FROM lazer_pins p WHERE p.user_id=s.user_id AND p.score_id=s.id)"),
         (
             "scores_first_count",
-            "s.passed=1 AND s.unranked=0 AND s.client='lazer' AND NOT EXISTS(SELECT 1 FROM scores x WHERE x.beatmap_id=s.beatmap_id AND x.mode=s.mode AND x.client=s.client AND x.passed=1 AND x.unranked=0 AND (x.score>s.score OR (x.score=s.score AND x.id<s.id)))",
+            "s.passed=1 AND s.unranked=0 AND s.client='lazer' AND NOT EXISTS(SELECT 1 FROM scores x WHERE x.beatmap_md5=s.beatmap_md5 AND x.mode=s.mode AND x.client=s.client AND x.passed=1 AND x.unranked=0 AND (x.score>s.score OR (x.score=s.score AND x.id<s.id)))",
         ),
     ] {
-        let count = if field == "scores_best_count" { "COUNT(DISTINCT s.beatmap_id)" } else { "COUNT(*)" };
+        let count = if field == "scores_best_count" { "COUNT(DISTINCT s.beatmap_md5)" } else { "COUNT(*)" };
         let sql = format!("SELECT {count} FROM scores s WHERE s.user_id=? AND s.mode=? AND {condition}");
         value[field] =
             json!(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str())).bind(user).bind(mode).fetch_one(&app.db).await?);
