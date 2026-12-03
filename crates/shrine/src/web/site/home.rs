@@ -42,7 +42,7 @@ async fn home_data(app: &AppState) -> anyhow::Result<std::sync::Arc<HomeData>> {
             .fetch_all(&app.db)
             .await?;
     let plays: Vec<ScoreRow> = sqlx::query_as("SELECT s.*,u.username,u.country FROM scores s JOIN users u ON u.id=s.user_id WHERE s.created_at>=unixepoch()-604800 AND s.passed=1 AND s.unranked=0 AND s.pp>0 AND u.id!=1 AND (u.privileges & 1)=1 ORDER BY s.pp DESC,s.id DESC LIMIT 8").fetch_all(&app.db).await?;
-    let maps = fmt::maps_for(&app.db, &plays).await?;
+    let maps = fmt::maps_for(app, plays.iter().map(|s| s.beatmap_md5.as_str())).await?;
     let data = std::sync::Arc::new(HomeData { registered, submitted, newest, plays, maps });
     *cached = Some((std::time::Instant::now(), data.clone()));
     Ok(data)

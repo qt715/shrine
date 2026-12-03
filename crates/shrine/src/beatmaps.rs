@@ -188,7 +188,11 @@ impl Beatmaps {
         }
     }
 
-    fn cache_beatmap(&self, map: &Beatmap) {
+    pub fn cached_by_md5(&self, md5: &str) -> Option<Beatmap> {
+        self.by_md5_cache.get(md5).map(|m| m.clone())
+    }
+
+    pub fn cache_beatmap(&self, map: &Beatmap) {
         if !map.is_frozen() {
             return;
         }

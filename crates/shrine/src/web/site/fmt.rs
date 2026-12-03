@@ -4,10 +4,11 @@ use std::collections::HashMap;
 
 use maud::{Markup, html};
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, SqlitePool};
+use sqlx::AssertSqlSafe;
 
 use crate::beatmaps::{Beatmap, status};
 use crate::scores::ScoreRow;
+use crate::state::AppState;
 
 pub const MODE_SLUGS: [&str; 4] = ["osu", "taiko", "fruits", "mania"];
 pub const MODE_NAMES: [&str; 4] = ["osu!", "osu!taiko", "osu!catch", "osu!mania"];
@@ -94,12 +95,22 @@ pub fn date(ts: i64) -> String {
 
 /// Flag emoji from regional indicators, with the code as tooltip.
 pub fn flag(country: &str) -> Markup {
-    let code = country.to_ascii_uppercase();
-    if code.len() != 2 || code == "XX" || !code.bytes().all(|b| b.is_ascii_uppercase()) {
+    let bytes = country.as_bytes();
+    if bytes.len() != 2 || !bytes[0].is_ascii_alphabetic() || !bytes[1].is_ascii_alphabetic() {
         // No emoji: the white flag is missing from many fonts and renders as a box.
         return html! { span.flag.flag-unknown title="Unknown country" { "?" } };
     }
-    let emoji: String = code.chars().map(|c| char::from_u32(0x1F1E6 + (c as u32 - 'A' as u32)).unwrap_or(c)).collect();
+    let code_bytes = [bytes[0].to_ascii_uppercase(), bytes[1].to_ascii_uppercase()];
+    let code = std::str::from_utf8(&code_bytes).unwrap_or("XX");
+    if code == "XX" {
+        return html! { span.flag.flag-unknown title="Unknown country" { "?" } };
+    }
+    let c0 = char::from_u32(0x1F1E6 + u32::from(code_bytes[0] - b'A')).unwrap_or('?');
+    let c1 = char::from_u32(0x1F1E6 + u32::from(code_bytes[1] - b'A')).unwrap_or('?');
+    let mut emoji = [0u8; 8];
+    let n0 = c0.encode_utf8(&mut emoji[..4]).len();
+    let n1 = c1.encode_utf8(&mut emoji[n0..n0 + 4]).len();
+    let emoji = std::str::from_utf8(&emoji[..n0 + n1]).unwrap_or("?");
     html! { span.flag title=(code) { (emoji) } }
 }
 
@@ -161,8 +172,8 @@ pub fn grade(grade: &str, passed: bool) -> Markup {
 
 /// Mod acronyms. lazer scores show their settings (e.g. `DT 1.3x`) on hover.
 pub fn mods(score: &ScoreRow) -> Markup {
-    let list: Vec<(String, String)> = match score.mods_json.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()) {
-        Some(Value::Array(mods)) => mods
+    if let Some(Value::Array(mods)) = score.mods_json.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()) {
+        let list: Vec<(String, String)> = mods
             .iter()
             .filter_map(|m| {
                 let acronym = m["acronym"].as_str()?.to_owned();
@@ -172,13 +183,24 @@ pub fn mods(score: &ScoreRow) -> Markup {
                 };
                 Some((acronym, settings))
             })
-            .collect(),
-        _ => crate::scoring::acronyms(score.mods as u32).into_iter().map(|a| (a, String::new())).collect(),
-    };
+            .collect();
+        return html! {
+            span.mods {
+                @for (acronym, settings) in &list {
+                    span.mod title=[(!settings.is_empty()).then_some(settings)] { (acronym) }
+                }
+            }
+        };
+    }
+    let bits = score.mods as u32;
+    if bits == 0 {
+        return html! { span.mods {} };
+    }
+    let mods = rosu_mods::GameModsIntermode::from_bits(bits);
     html! {
         span.mods {
-            @for (acronym, settings) in &list {
-                span.mod title=[(!settings.is_empty()).then_some(settings)] { (acronym) }
+            @for m in mods.iter() {
+                span.mod { (m.acronym().as_str()) }
             }
         }
     }
@@ -217,20 +239,33 @@ pub fn csrf_field(session: &super::session::SessionUser) -> Markup {
     html! { input type="hidden" name="csrf" value=(session.csrf); }
 }
 
-/// Loads the beatmaps referenced by `scores` in one query, keyed by md5.
-pub async fn maps_for(db: &SqlitePool, scores: &[ScoreRow]) -> anyhow::Result<HashMap<String, Beatmap>> {
-    let mut md5s: Vec<&str> = scores.iter().map(|s| s.beatmap_md5.as_str()).collect();
-    md5s.sort_unstable();
-    md5s.dedup();
-    if md5s.is_empty() {
-        return Ok(HashMap::new());
+/// Loads the beatmaps referenced by `md5s`, using `Beatmaps`' frozen cache first and
+/// fetching only uncached hashes from SQLite in one query.
+pub async fn maps_for<'a>(app: &AppState, md5s: impl IntoIterator<Item = &'a str>) -> anyhow::Result<HashMap<String, Beatmap>> {
+    let mut unique: Vec<&'a str> = md5s.into_iter().collect();
+    unique.sort_unstable();
+    unique.dedup();
+    let mut out = HashMap::with_capacity(unique.len());
+    let mut missing = Vec::new();
+    for md5 in unique {
+        if let Some(map) = app.beatmaps.cached_by_md5(md5) {
+            out.insert(map.md5.clone(), map);
+        } else {
+            missing.push(md5);
+        }
     }
-    let placeholders = vec!["?"; md5s.len()].join(",");
-    let mut query = sqlx::query_as::<_, Beatmap>(AssertSqlSafe(format!("SELECT * FROM beatmaps WHERE md5 IN ({placeholders})")));
-    for md5 in md5s {
-        query = query.bind(md5);
+    if !missing.is_empty() {
+        let placeholders = vec!["?"; missing.len()].join(",");
+        let mut query = sqlx::query_as::<_, Beatmap>(AssertSqlSafe(format!("SELECT * FROM beatmaps WHERE md5 IN ({placeholders})")));
+        for md5 in missing {
+            query = query.bind(md5);
+        }
+        for map in query.fetch_all(&app.db).await? {
+            app.beatmaps.cache_beatmap(&map);
+            out.insert(map.md5.clone(), map);
+        }
     }
-    Ok(query.fetch_all(db).await?.into_iter().map(|m| (m.md5.clone(), m)).collect())
+    Ok(out)
 }
 
 #[cfg(test)]
