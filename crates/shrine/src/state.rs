@@ -13,6 +13,7 @@ use crate::online::Online;
 use crate::users::AuthCache;
 
 pub type AppState = Arc<App>;
+pub type CountryCache = DashMap<(i64, bool), (std::time::Instant, Arc<Vec<String>>)>;
 
 pub struct App {
     pub config: Config,
@@ -25,6 +26,8 @@ pub struct App {
     /// Custom avatar mtime (unix seconds) per user id, loaded from `avatars/` at startup
     /// and updated on upload/removal so `lazer::json::compact_user` avoids per-row `stat()`.
     pub avatar_versions: DashMap<i64, u64>,
+    /// Short-lived cache of distinct countries with ranked players per `(mode, is_performance)`.
+    pub ranking_countries: CountryCache,
 }
 
 impl App {
@@ -64,6 +67,7 @@ impl App {
             beatmaps,
             lazer: crate::lazer::LazerState::default(),
             avatar_versions,
+            ranking_countries: DashMap::new(),
         }))
     }
 

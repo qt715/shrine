@@ -56,10 +56,31 @@ async fn index(
     let page = filter.page.unwrap_or(1).clamp(1, 1_000_000);
     let eligible = if performance { " AND s.pp>0" } else { "" };
     let order = if performance { "s.pp" } else { "s.ranked_score" };
-    let countries:Vec<String>=sqlx::query_scalar(AssertSqlSafe(format!("SELECT DISTINCT u.country FROM user_stats s JOIN users u ON u.id=s.user_id WHERE s.mode=? AND s.playcount>0 AND u.id!=1 AND (u.privileges & 1)=1{eligible} ORDER BY u.country")))
-        .bind(mode).fetch_all(&app.db).await?;
-    let rows:Vec<RankedPlayer>=sqlx::query_as(AssertSqlSafe(format!("SELECT u.id,u.username,u.country,s.accuracy,s.playcount,s.pp,s.ranked_score,s.count_xh,s.count_x,s.count_sh,s.count_s,s.count_a FROM user_stats s JOIN users u ON u.id=s.user_id WHERE s.mode=? AND s.playcount>0 AND u.id!=1 AND (u.privileges & 1)=1{eligible} AND (?='' OR u.country=?) ORDER BY {order} DESC,u.id LIMIT 51 OFFSET ?")))
-        .bind(mode).bind(&country).bind(&country).bind((page-1)*50).fetch_all(&app.db).await?;
+    let countries = ranking_countries(&app, mode, performance, eligible).await?;
+    let rows: Vec<RankedPlayer> = if country.is_empty() {
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT u.id,u.username,u.country,s.accuracy,s.playcount,s.pp,s.ranked_score,s.count_xh,s.count_x,s.count_sh,s.count_s,s.count_a
+             FROM user_stats s JOIN users u ON u.id=s.user_id
+             WHERE s.mode=? AND s.playcount>0 AND u.id!=1 AND (u.privileges & 1)=1{eligible}
+             ORDER BY {order} DESC,u.id LIMIT 51 OFFSET ?"
+        )))
+        .bind(mode)
+        .bind((page - 1) * 50)
+        .fetch_all(&app.db)
+        .await?
+    } else {
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT u.id,u.username,u.country,s.accuracy,s.playcount,s.pp,s.ranked_score,s.count_xh,s.count_x,s.count_sh,s.count_s,s.count_a
+             FROM user_stats s JOIN users u ON u.id=s.user_id
+             WHERE s.mode=? AND s.playcount>0 AND u.id!=1 AND (u.privileges & 1)=1{eligible} AND u.country=?
+             ORDER BY {order} DESC,u.id LIMIT 51 OFFSET ?"
+        )))
+        .bind(mode)
+        .bind(&country)
+        .bind((page - 1) * 50)
+        .fetch_all(&app.db)
+        .await?
+    };
     let href = |p| format!("/rankings/{slug}/{kind}?country={country}&page={p}");
     Ok(layout(
         &app,
@@ -75,7 +96,7 @@ async fn index(
             section.card {
                 h2 { (fmt::mode_name(mode)) " · " (if performance {"Performance"} else {"Ranked score"}) }
                 form.ranking-filter method="get" {
-                    label { span { "Country" } select name="country" data-ranking-country { option value="" selected[country.is_empty()] { "All countries" } @for cc in &countries { option value=(cc) selected[*cc==country] { (cc) } } } }
+                    label { span { "Country" } select name="country" data-ranking-country { option value="" selected[country.is_empty()] { "All countries" } @for cc in countries.iter() { option value=(cc) selected[*cc==country] { (cc) } } } }
                     button type="submit" { "Apply filter" }
                 }
                 @if rows.is_empty() { p.empty-state { "No ranked players here yet. Try another country or mode." } }
@@ -93,4 +114,28 @@ async fn index(
             }
         },
     ))
+}
+
+async fn ranking_countries(
+    app: &AppState,
+    mode: i64,
+    performance: bool,
+    eligible: &str,
+) -> Result<std::sync::Arc<Vec<String>>, sqlx::Error> {
+    let key = (mode, performance);
+    if let Some(entry) = app.ranking_countries.get(&key)
+        && entry.0.elapsed() < std::time::Duration::from_secs(30)
+    {
+        return Ok(entry.1.clone());
+    }
+    let list: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT DISTINCT u.country FROM user_stats s JOIN users u ON u.id=s.user_id
+         WHERE s.mode=? AND s.playcount>0 AND u.id!=1 AND (u.privileges & 1)=1{eligible} ORDER BY u.country"
+    )))
+    .bind(mode)
+    .fetch_all(&app.db)
+    .await?;
+    let list = std::sync::Arc::new(list);
+    app.ranking_countries.insert(key, (std::time::Instant::now(), list.clone()));
+    Ok(list)
 }

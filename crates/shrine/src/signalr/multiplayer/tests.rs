@@ -40,6 +40,7 @@ fn app() -> AppState {
         beatmaps,
         lazer: Default::default(),
         avatar_versions: Default::default(),
+        ranking_countries: Default::default(),
     })
 }
 #[test]
