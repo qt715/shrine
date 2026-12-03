@@ -204,7 +204,7 @@ fn stat(label: &str, value: impl std::fmt::Display) -> Markup {
 }
 
 async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>, Query(q): Query<DetailQuery>) -> PageResult {
-    let set = app.beatmaps.set_json(id).await?.ok_or(SiteError::NotFound)?;
+    let set = app.beatmaps.set_json_arc(id).await?.ok_or(SiteError::NotFound)?;
     let maps: Vec<Beatmap> =
         sqlx::query_as("SELECT * FROM beatmaps WHERE set_id=? ORDER BY stars DESC, id").bind(id).fetch_all(&app.db).await?;
     let mode = requested_mode(q.mode.as_deref())?;

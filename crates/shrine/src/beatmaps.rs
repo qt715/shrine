@@ -151,10 +151,17 @@ pub struct Beatmaps {
     missing: DashMap<String, Instant>,
     /// Serialises fetches per key so concurrent requests share one download.
     inflight: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Bounded in-memory cache of frozen beatmaps by id and by md5.
+    by_id_cache: DashMap<i64, Beatmap>,
+    by_md5_cache: DashMap<String, Beatmap>,
+    /// Bounded in-memory cache of frozen beatmapset JSON (with `policy` applied).
+    set_json_cache: DashMap<i64, Arc<Value>>,
     pub policy: RankPolicy,
 }
 
 const NEGATIVE_TTL: Duration = Duration::from_secs(600);
+const BEATMAP_CACHE_CAP: usize = 512;
+const SET_CACHE_CAP: usize = 256;
 
 impl Beatmaps {
     pub fn new(db: SqlitePool, http: reqwest::Client, config: &Config) -> Self {
@@ -170,8 +177,23 @@ impl Beatmaps {
             refresh_secs: config.beatmaps.unranked_refresh_secs,
             missing: DashMap::new(),
             inflight: DashMap::new(),
+            by_id_cache: DashMap::new(),
+            by_md5_cache: DashMap::new(),
+            set_json_cache: DashMap::new(),
             policy: RankPolicy::new(&config.beatmaps),
         }
+    }
+
+    fn cache_beatmap(&self, map: &Beatmap) {
+        if !map.is_frozen() {
+            return;
+        }
+        if self.by_id_cache.len() >= BEATMAP_CACHE_CAP {
+            self.by_id_cache.clear();
+            self.by_md5_cache.clear();
+        }
+        self.by_id_cache.insert(map.id, map.clone());
+        self.by_md5_cache.insert(map.md5.clone(), map.clone());
     }
 
     async fn cached<F>(&self, column: &str, key: &str, fetch: F) -> Result<Option<Beatmap>>
@@ -183,6 +205,7 @@ impl Beatmaps {
         if let Some(map) = &local
             && (map.is_frozen() || now() - map.fetched_at < self.refresh_secs)
         {
+            self.cache_beatmap(map);
             return Ok(local);
         }
         let miss_key = format!("{column}:{key}");
@@ -214,7 +237,11 @@ impl Beatmaps {
             }
             return Err(e);
         }
-        Ok(sqlx::query_as(AssertSqlSafe(query.as_str())).bind(key).fetch_optional(&self.db).await?)
+        let found: Option<Beatmap> = sqlx::query_as(AssertSqlSafe(query.as_str())).bind(key).fetch_optional(&self.db).await?;
+        if let Some(map) = &found {
+            self.cache_beatmap(map);
+        }
+        Ok(found)
     }
 
     pub async fn by_md5(&self, md5: &str) -> Result<Option<Beatmap>> {
@@ -222,10 +249,16 @@ impl Beatmaps {
             return Ok(None);
         }
         let md5 = md5.to_ascii_lowercase();
+        if let Some(map) = self.by_md5_cache.get(&md5) {
+            return Ok(Some(map.clone()));
+        }
         self.cached("md5", &md5, async || self.lookup_set_id(&format!("api/v2/md5/{md5}")).await).await
     }
 
     pub async fn by_id(&self, id: i64) -> Result<Option<Beatmap>> {
+        if let Some(map) = self.by_id_cache.get(&id) {
+            return Ok(Some(map.clone()));
+        }
         self.cached("id", &id.to_string(), async || self.lookup_set_id(&format!("api/v2/b/{id}")).await).await
     }
 
@@ -240,26 +273,38 @@ impl Beatmaps {
     /// osu!api v2 shaped beatmapset JSON (with `beatmaps`), fetched if unknown.
     /// Statuses are the served ones (see [`RankPolicy`]).
     pub async fn set_json(&self, set_id: i64) -> Result<Option<Value>> {
+        Ok(self.set_json_arc(set_id).await?.map(|v| (*v).clone()))
+    }
+
+    /// Shared read-only variant of [`set_json`] backed by an in-memory cache for frozen sets.
+    pub async fn set_json_arc(&self, set_id: i64) -> Result<Option<Arc<Value>>> {
+        if let Some(cached) = self.set_json_cache.get(&set_id) {
+            return Ok(Some(cached.clone()));
+        }
         let row: Option<(String, i64)> =
             sqlx::query_as("SELECT data, fetched_at FROM beatmapsets WHERE id = ?").bind(set_id).fetch_optional(&self.db).await?;
-        // The stored JSON is the mirror's, so `ranked` here is the official status.
-        let cached = |data: &str| -> Result<Value> {
-            let mut json: Value = serde_json::from_str(data)?;
-            self.policy.apply_to_set(&mut json);
-            Ok(json)
-        };
         if let Some((data, fetched_at)) = &row {
-            let official: Value = serde_json::from_str(data)?;
-            let frozen = matches!(official["ranked"].as_i64(), Some(status::RANKED | status::APPROVED | status::LOVED));
+            let mut json: Value = serde_json::from_str(data)?;
+            let frozen = matches!(json["ranked"].as_i64(), Some(status::RANKED | status::APPROVED | status::LOVED));
             if frozen || now() - fetched_at < self.refresh_secs {
-                return cached(data).map(Some);
+                self.policy.apply_to_set(&mut json);
+                let arc = Arc::new(json);
+                if frozen {
+                    if self.set_json_cache.len() >= SET_CACHE_CAP {
+                        self.set_json_cache.clear();
+                    }
+                    self.set_json_cache.insert(set_id, arc.clone());
+                }
+                return Ok(Some(arc));
             }
         }
         match self.fetch_set(set_id).await {
-            Ok(json) => Ok(json),
+            Ok(json) => Ok(json.map(Arc::new)),
             Err(e) if row.is_some() => {
                 tracing::warn!("refreshing beatmapset {set_id} failed, serving cached data: {e:#}");
-                cached(&row.unwrap().0).map(Some)
+                let mut json: Value = serde_json::from_str(&row.unwrap().0)?;
+                self.policy.apply_to_set(&mut json);
+                Ok(Some(Arc::new(json)))
             }
             Err(e) => Err(e),
         }
@@ -364,6 +409,9 @@ impl Beatmaps {
             .await?;
         }
         tx.commit().await?;
+        self.set_json_cache.remove(&set_id);
+        self.by_id_cache.retain(|_, m| m.set_id != set_id);
+        self.by_md5_cache.retain(|_, m| m.set_id != set_id);
         let mut set = set;
         self.policy.apply_to_set(&mut set);
         Ok(Some(set))
@@ -384,6 +432,11 @@ impl Beatmaps {
             }
         }
         tx.commit().await?;
+        if changed > 0 {
+            self.by_id_cache.clear();
+            self.by_md5_cache.clear();
+            self.set_json_cache.clear();
+        }
         Ok(changed)
     }
 
@@ -425,6 +478,14 @@ impl Beatmaps {
             .bind(map_id)
             .execute(&self.db)
             .await?;
+        if let Some(mut m) = self.by_id_cache.get_mut(&map_id) {
+            m.plays += 1;
+            m.passes += i64::from(passed);
+            if let Some(mut by_md5) = self.by_md5_cache.get_mut(&m.md5) {
+                by_md5.plays = m.plays;
+                by_md5.passes = m.passes;
+            }
+        }
         Ok(())
     }
 
