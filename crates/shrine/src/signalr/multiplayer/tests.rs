@@ -39,6 +39,7 @@ fn app() -> AppState {
         auth: Default::default(),
         beatmaps,
         lazer: Default::default(),
+        avatar_versions: Default::default(),
     })
 }
 #[test]

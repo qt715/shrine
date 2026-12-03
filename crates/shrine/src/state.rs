@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use dashmap::DashMap;
 use sqlx::ConnectOptions;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -21,6 +22,9 @@ pub struct App {
     pub auth: AuthCache,
     pub beatmaps: Beatmaps,
     pub lazer: crate::lazer::LazerState,
+    /// Custom avatar mtime (unix seconds) per user id, loaded from `avatars/` at startup
+    /// and updated on upload/removal so `lazer::json::compact_user` avoids per-row `stat()`.
+    pub avatar_versions: DashMap<i64, u64>,
 }
 
 impl App {
@@ -50,6 +54,7 @@ impl App {
         }
         online.create_channel("#lobby", "Multiplayer lobby discussion", false, false);
         let beatmaps = Beatmaps::new(db.clone(), http, &config);
+        let avatar_versions = load_avatar_versions(&config.data_path("avatars"));
         Ok(Arc::new(App {
             config,
             db,
@@ -58,8 +63,66 @@ impl App {
             auth: AuthCache::default(),
             beatmaps,
             lazer: crate::lazer::LazerState::default(),
+            avatar_versions,
         }))
     }
+
+    pub fn avatar_version(&self, id: i64) -> u64 {
+        if self.avatar_versions.is_empty() {
+            return 0;
+        }
+        self.avatar_versions.get(&id).map_or(0, |v| *v)
+    }
+
+    pub fn refresh_avatar_version(&self, id: i64) {
+        let version = ["png", "jpg"]
+            .iter()
+            .find_map(|ext| std::fs::metadata(self.config.data_path(format!("avatars/{id}.{ext}"))).ok()?.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        if version == 0 {
+            self.avatar_versions.remove(&id);
+        } else {
+            self.avatar_versions.insert(id, version);
+        }
+    }
+}
+
+fn load_avatar_versions(dir: &std::path::Path) -> DashMap<i64, u64> {
+    let versions = DashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return versions;
+    };
+    let mut jpgs = Vec::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        let (stem, is_png) = if let Some(s) = name.strip_suffix(".png") {
+            (s, true)
+        } else if let Some(s) = name.strip_suffix(".jpg") {
+            (s, false)
+        } else {
+            continue;
+        };
+        let Ok(id) = stem.parse::<i64>() else { continue };
+        let secs = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        if secs == 0 {
+            continue;
+        }
+        if is_png {
+            versions.insert(id, secs);
+        } else {
+            jpgs.push((id, secs));
+        }
+    }
+    for (id, secs) in jpgs {
+        versions.entry(id).or_insert(secs);
+    }
+    versions
 }
 
 /// Hosts Shrine never contacts, even through a redirect or the image proxy (owner's choice):

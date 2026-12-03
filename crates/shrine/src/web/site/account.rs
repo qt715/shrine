@@ -403,6 +403,7 @@ async fn update_inner(app: &AppState, s: &SessionUser, section: &str, f: Update)
             for ext in ["png", "jpg"] {
                 remove_file(&app.config.data_path(format!("avatars/{}.{ext}", s.user.id))).await?;
             }
+            app.refresh_avatar_version(s.user.id);
         }
         _ => return Err(SiteError::NotFound),
     }
@@ -439,6 +440,7 @@ async fn avatar(State(app): State<AppState>, Auth(s): Auth, mut form: Multipart)
     let path = app.config.data_path(format!("avatars/{}.{ext}", s.user.id));
     tokio::fs::write(&path, bytes).await.map_err(|e| SiteError::Internal(e.into()))?;
     remove_file(&app.config.data_path(format!("avatars/{}.{}", s.user.id, if ext == "png" { "jpg" } else { "png" }))).await?;
+    app.refresh_avatar_version(s.user.id);
     Ok(Redirect::to("/account?saved=Avatar"))
 }
 

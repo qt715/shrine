@@ -81,11 +81,12 @@ pub fn avatar_url(config: &Config, id: i64) -> String {
 
 /// Compact user for leaderboards, chat and score listings.
 pub fn compact_user(app: &AppState, id: i64, username: &str, country: &str) -> Value {
+    let version = app.avatar_version(id);
     json!({
         "id": id,
         "username": username,
         "country_code": country,
-        "avatar_url": avatar_url(&app.config, id),
+        "avatar_url": format!("{}/a/{id}?{version}", crate::web::base_url(&app.config)),
         "is_online": app.online.is_online(id as i32),
         "is_bot": id == i64::from(crate::users::BOT_ID),
         "is_supporter": true,
