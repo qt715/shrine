@@ -133,7 +133,10 @@ async fn start_session(app: &AppState, user: &users::User, req: &LoginRequest) -
 
     // Our own panel first, then everyone else's, then tell everyone about us.
     session.enqueue(&session.presence_and_stats_packets());
-    session.enqueue(&bot_presence_packets());
+    session.enqueue(&bot_presence_packets(BOT_ID, "Shrine"));
+    for bot in app.bots.online() {
+        session.enqueue(&bot_presence_packets(bot.identity.id, &bot.identity.username));
+    }
     for other in app.online.users() {
         if other.id() != session.id() {
             session.enqueue(&other.presence_and_stats_packets());
@@ -147,10 +150,10 @@ async fn start_session(app: &AppState, user: &users::User, req: &LoginRequest) -
     Ok((token, session.dequeue()))
 }
 
-pub fn bot_presence_packets() -> Vec<u8> {
+pub fn bot_presence_packets(id: i32, name: &str) -> Vec<u8> {
     let mut out = packets::user_presence(&packets::Presence {
-        user_id: BOT_ID,
-        username: "Shrine".into(),
+        user_id: id,
+        username: name.into(),
         utc_offset: 0,
         country: 0,
         privileges: (shrine_bancho::types::client_privileges::PLAYER | shrine_bancho::types::client_privileges::DEVELOPER) as u8,
@@ -160,9 +163,9 @@ pub fn bot_presence_packets() -> Vec<u8> {
         global_rank: 0,
     });
     out.extend(packets::user_stats(&packets::Stats {
-        user_id: BOT_ID,
+        user_id: id,
         action: shrine_bancho::types::action::TESTING,
-        info_text: "the shrine".into(),
+        info_text: if id == BOT_ID { "the shrine" } else { "chat automation" }.into(),
         map_md5: String::new(),
         mods: 0,
         mode: 0,

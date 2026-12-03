@@ -1,4 +1,4 @@
-use super::{PageResult, SiteError, Viewer, fmt, layout};
+use super::{PageMeta, PageResult, SiteError, Viewer, fmt, layout, layout_with_meta};
 use crate::{
     beatmaps::Beatmap,
     online::ModeStats,
@@ -112,7 +112,7 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
         let mut conn = app.db.acquire().await?;
         let country_rank: i64 = match mode {
             Some(mode) if stat.pp > 0.0 => {
-                sqlx::query_scalar("SELECT COUNT(*) + 1 FROM user_stats s JOIN users u ON u.id=s.user_id WHERE s.mode=? AND s.pp>? AND u.country=? AND u.id != 1 AND (u.privileges & 1)=1")
+                sqlx::query_scalar("SELECT COUNT(*) + 1 FROM user_stats s JOIN users u ON u.id=s.user_id WHERE s.mode=? AND s.pp>? AND u.country=? AND NOT u.is_bot AND (u.privileges & 1)=1")
                     .bind(mode).bind(stat.pp).bind(&player.country).fetch_one(&mut *conn).await?
             }
             _ => 0,
@@ -163,6 +163,7 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
     let stable = app.online.stable(player.id32()).is_some();
     let lazer = app.online.lazer(player.id32()).is_some();
     let banner = crate::images::banner_url(&app, player.id);
+    let country = crate::country::name(&player.country).unwrap_or(&player.country);
     let scope = if mode.is_some() { "in this mode " } else { "" };
     let body = html! {
         @if restricted { div.notice.error { strong { "Restricted player" } " · This profile is only visible to administrators." } }
@@ -170,7 +171,7 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
             @if let Some(url) = &banner { img.player-banner src=(url) alt=""; }
             div.player-identity {
                 (fmt::avatar(player.id, 112))
-                div { h1 { (player.username) } div { (fmt::flag(&player.country)) " " (crate::country::name(&player.country).unwrap_or(&player.country)) }
+                div { h1 { (player.username) } div { (fmt::flag(&player.country)) " " (country) }
                     div.badges { @for (bit, name) in [(privileges::OWNER,"Owner"),(privileges::ADMIN,"Admin"),(privileges::MODERATOR,"Moderator"),(privileges::SUPPORTER,"Supporter")] { @if player.privileges & bit != 0 { span.badge { (name) } } } }
                     div.muted { "Joined " (fmt::date(player.created_at)) " · "
                         @if stable || lazer { "Online now · " @if stable { (fmt::client_badge("stable")) } " " @if lazer { (fmt::client_badge("lazer")) } }
@@ -221,7 +222,46 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
         }
         section.card { h2 { "Multiplayer history" } @if rooms.is_empty() { p.empty-state { "No multiplayer rooms played yet." } } @else { (super::rooms::room_list(&rooms)) } }
     };
-    Ok(layout(&app, &viewer, &player.username, body).into_response())
+    let meta = (!restricted).then(|| {
+        let base = crate::web::base_url(&app.config);
+        let id = player.id;
+        let mut url = format!("{base}/users/{id}");
+        if let Some(m) = mode {
+            url.push('/');
+            url.push_str(fmt::mode_slug(m));
+        }
+        PageMeta {
+            title: &player.username,
+            description: profile_description(country, mode, stat, &stats),
+            url,
+            // The square avatar identifies the player in a compact card without cropping a wide banner.
+            image: format!("{base}/a/{id}?v={}", app.avatar_version(id)),
+            image_size: Some((256, 256)),
+            kind: "profile",
+            card: "summary",
+            theme_color: None,
+        }
+    });
+    Ok(layout_with_meta(&app, &viewer, &player.username, meta, body).into_response())
+}
+
+fn profile_description(country: &str, mode: Option<i64>, stat: &ModeStats, stats: &[ModeStats; 4]) -> String {
+    let summary = |mode, stat: &ModeStats| {
+        let rank = if stat.rank > 0 { format!("#{} global", fmt::number(stat.rank)) } else { "Unranked".into() };
+        format!("{} · {rank} · {} · {}", fmt::mode_name(mode), fmt::pp(stat.pp), fmt::accuracy(stat.accuracy))
+    };
+    let plays = fmt::number(stat.playcount);
+    if let Some(mode) = mode {
+        return format!("{country} · {} · {plays} plays", summary(mode, stat));
+    }
+    let totals = format!("{country} · {plays} plays · {} played", fmt::playtime(stat.playtime));
+    // Compare global ranks rather than pp across modes; without a rank, use plays.
+    let best = stats
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.rank > 0 || s.playcount > 0)
+        .min_by_key(|(_, s)| (s.rank == 0, s.rank, std::cmp::Reverse(s.playcount)));
+    if let Some((mode, best)) = best { format!("{totals} · Best: {}", summary(mode as i64, best)) } else { totals }
 }
 
 fn stat_box(label: &str, value: String) -> Markup {

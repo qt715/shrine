@@ -61,7 +61,7 @@ async fn index(
         sqlx::query_as(AssertSqlSafe(format!(
             "SELECT u.id,u.username,u.country,s.accuracy,s.playcount,s.pp,s.ranked_score,s.count_xh,s.count_x,s.count_sh,s.count_s,s.count_a
              FROM user_stats s JOIN users u ON u.id=s.user_id
-             WHERE s.mode=? AND s.playcount>0 AND u.id!=1 AND (u.privileges & 1)=1{eligible}
+             WHERE s.mode=? AND s.playcount>0 AND NOT u.is_bot AND (u.privileges & 1)=1{eligible}
              ORDER BY {order} DESC,u.id LIMIT 51 OFFSET ?"
         )))
         .bind(mode)
@@ -72,7 +72,7 @@ async fn index(
         sqlx::query_as(AssertSqlSafe(format!(
             "SELECT u.id,u.username,u.country,s.accuracy,s.playcount,s.pp,s.ranked_score,s.count_xh,s.count_x,s.count_sh,s.count_s,s.count_a
              FROM user_stats s JOIN users u ON u.id=s.user_id
-             WHERE s.mode=? AND s.playcount>0 AND u.id!=1 AND (u.privileges & 1)=1{eligible} AND u.country=?
+             WHERE s.mode=? AND s.playcount>0 AND NOT u.is_bot AND (u.privileges & 1)=1{eligible} AND u.country=?
              ORDER BY {order} DESC,u.id LIMIT 51 OFFSET ?"
         )))
         .bind(mode)
@@ -130,7 +130,7 @@ async fn ranking_countries(
     }
     let list: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT DISTINCT u.country FROM user_stats s JOIN users u ON u.id=s.user_id
-         WHERE s.mode=? AND s.playcount>0 AND u.id!=1 AND (u.privileges & 1)=1{eligible} ORDER BY u.country"
+         WHERE s.mode=? AND s.playcount>0 AND NOT u.is_bot AND (u.privileges & 1)=1{eligible} ORDER BY u.country"
     )))
     .bind(mode)
     .fetch_all(&app.db)

@@ -48,6 +48,7 @@ pub struct Identity {
     pub country: String,
     pub client_privileges: i32,
     pub is_staff: bool,
+    pub is_bot: bool,
 }
 
 impl Identity {
@@ -58,6 +59,7 @@ impl Identity {
             country: user.country.clone(),
             client_privileges: user.client_privileges(),
             is_staff: user.is_staff(),
+            is_bot: user.is_bot,
         }
     }
 }
@@ -194,6 +196,7 @@ pub struct Channel {
     /// Instanced channels (multiplayer/spectator) are hidden from channel lists.
     pub instance: bool,
     pub members: HashSet<(i32, ClientKind)>,
+    pub bots: HashSet<i32>,
 }
 
 impl Channel {
@@ -307,6 +310,7 @@ impl Online {
                     auto_join,
                     instance,
                     members: HashSet::new(),
+                    bots: HashSet::new(),
                 }))
             })
             .clone()
@@ -366,7 +370,7 @@ impl Online {
     /// `msg_id` is the stored message id (lazer needs it).
     pub fn send_to_channel(
         &self,
-        config: &crate::config::Config,
+        app: &crate::state::AppState,
         name: &str,
         sender: &Identity,
         sender_kind: Option<ClientKind>,
@@ -376,9 +380,14 @@ impl Online {
         let Some(channel) = self.channel(name) else {
             return false;
         };
-        let (display, channel_id, members) = {
+        let (display, channel_id, members, bots) = {
             let ch = channel.lock();
-            (ch.display_name().to_owned(), ch.id, ch.members.iter().copied().collect::<Vec<_>>())
+            (
+                ch.display_name().to_owned(),
+                ch.id,
+                ch.members.iter().copied().collect::<Vec<_>>(),
+                ch.bots.iter().copied().collect::<Vec<_>>(),
+            )
         };
         let packet = packets::send_message(&Message {
             sender: sender.username.clone(),
@@ -398,10 +407,16 @@ impl Online {
                 }
                 ClientKind::Lazer => {
                     if let Some(s) = self.lazer(user_id) {
-                        s.send_lazer_event(crate::lazer::chat::message_event(config, msg_id, channel_id, sender, text));
+                        s.send_lazer_event(crate::lazer::chat::message_event(&app.config, msg_id, channel_id, sender, text));
                     }
                 }
             }
+        }
+        let recipients = bots.into_iter().filter(|&id| id != sender.id).filter_map(|id| app.bots.get(id));
+        let mut message = None;
+        for bot in recipients {
+            let message = message.get_or_insert_with(|| Arc::new(crate::bots::Message::new(msg_id, sender, Some(name), None, text)));
+            bot.push(message.clone());
         }
         true
     }

@@ -22,6 +22,8 @@ pub struct Config {
     pub beatmaps: BeatmapConfig,
     #[serde(default)]
     pub matchmaking: MatchmakingConfig,
+    #[serde(default, deserialize_with = "crate::webhooks::deserialize_endpoints", skip_serializing_if = "Vec::is_empty")]
+    pub webhooks: Vec<crate::webhooks::Endpoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,7 +181,11 @@ impl Default for BeatmapConfig {
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let mut config: Self = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let mut config: Self = toml::from_str(&text).map_err(|e: toml::de::Error| {
+            // The full TOML diagnostic includes source lines that may contain webhook credentials.
+            let line = e.span().map_or(1, |span| text.as_bytes()[..span.start].iter().filter(|&&b| b == b'\n').count() + 1);
+            anyhow::anyhow!("parsing {} at line {line}: {}", path.display(), e.message())
+        })?;
         if config.data_dir.is_relative()
             && let Some(dir) = path.parent()
         {
@@ -206,6 +212,7 @@ impl Config {
             server: ServerConfig::default(),
             beatmaps: BeatmapConfig::default(),
             matchmaking: MatchmakingConfig::default(),
+            webhooks: Vec::new(),
         }
     }
 

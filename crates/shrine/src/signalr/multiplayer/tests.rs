@@ -35,6 +35,7 @@ fn app() -> AppState {
         config,
         db,
         online: crate::online::Online::new(),
+        bots: Default::default(),
         matches: Default::default(),
         auth: Default::default(),
         beatmaps,
@@ -42,6 +43,7 @@ fn app() -> AppState {
         avatar_versions: Default::default(),
         banner_versions: Default::default(),
         ranking_countries: Default::default(),
+        webhooks: Default::default(),
     })
 }
 #[test]

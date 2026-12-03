@@ -10,7 +10,7 @@ use maud::{Markup, html};
 use serde::Deserialize;
 use sqlx::FromRow;
 
-use super::{PageResult, SiteError, fmt, layout, session::Viewer};
+use super::{PageMeta, PageResult, SiteError, fmt, layout, layout_with_meta, session::Viewer};
 use crate::{beatmaps::Beatmap, scores, state::AppState};
 
 pub const CSS: &str = r#"
@@ -235,7 +235,7 @@ async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>
         return Err(SiteError::BadRequest("Only osu!standard difficulties can be converted to another game mode.".into()));
     }
     let has_stable: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM best_scores b JOIN users u ON u.id=b.user_id WHERE b.beatmap_md5=? AND b.mode=? AND b.client='stable' AND (u.privileges & 1)=1)",
+        "SELECT EXISTS(SELECT 1 FROM best_scores b JOIN users u ON u.id=b.user_id WHERE b.beatmap_md5=? AND b.mode=? AND b.client='stable' AND (u.privileges & 1)=1 AND NOT u.is_bot)",
     )
     .bind(&selected.md5)
     .bind(mode)
@@ -266,14 +266,11 @@ async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>
         .await?;
     drop(conn);
     let json = set["beatmaps"].as_array().and_then(|maps| maps.iter().find(|b| b["id"].as_i64() == Some(selected.id)));
-    Ok(layout(
-        &app,
-        &viewer,
-        &format!("{} — {}", selected.artist, selected.title),
-        html! {
+    let cover = fmt::beatmap_cover(id);
+    let body = html! {
             div data-beatmapset=(id) {
                 section.map-hero {
-                    img.map-hero-bg src={ "https://assets.ppy.sh/beatmaps/" (id) "/covers/cover.jpg" } alt="";
+                    img.map-hero-bg src=(cover) alt="";
                     div.map-hero-body {
                         h1 { span.map-hero-artist { (selected.artist) " – " } (selected.title) }
                         div.map-hero-meta {
@@ -343,8 +340,32 @@ async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>
                     }
                 }
             }
-        },
-    ))
+    };
+    let title = format!("{} – {} [{}]", selected.artist, selected.title, selected.version);
+    let base = crate::web::base_url(&app.config);
+    let url = if q.b.is_some() || q.mode.is_some() || q.client.is_some() {
+        format!("{base}{}", map_url(id, selected.id, mode, client))
+    } else {
+        format!("{base}/beatmapsets/{id}")
+    };
+    let meta = PageMeta {
+        title: &title,
+        description: format!(
+            "{} · {:.2}★ · {} · {:.1} BPM · Mapped by {}",
+            fmt::status_name(selected.status),
+            selected.stars,
+            fmt::duration(selected.total_length),
+            selected.bpm,
+            selected.creator,
+        ),
+        url,
+        image: cover,
+        image_size: None,
+        kind: "website",
+        card: "summary_large_image",
+        theme_color: Some(fmt::star_color(selected.stars)),
+    };
+    Ok(layout_with_meta(&app, &viewer, &title, Some(meta), body))
 }
 
 fn leaderboard_header(client: &str) -> Markup {

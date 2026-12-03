@@ -25,6 +25,8 @@ Both clients share accounts, friends, chat, presence and pp. A stable player see
 
 Leaderboards are kept per client, because stable's classic score and lazer's standardised score can't be compared. pp and statistics are shared: the best pp play on each map counts, whichever client set it.
 
+Server owners can send [outgoing webhooks](docs/self-hosting.md#outgoing-webhooks) to Discord or a JSON receiver for registrations, score milestones, map status changes, admin actions and server startup.
+
 ## Layout
 
 ```
@@ -133,7 +135,9 @@ Non-room lazer endpoints and upstream restrictions are documented in [the endpoi
 | Scores with replay download | `/scores/{id}`, `/scores/{id}/download` |
 | Multiplayer, playlist and ranked-play history | `/multiplayer/rooms`, `/multiplayer/rooms/{id}` |
 | Log in, register, account settings (avatar and banner with cropping, username, password, email, country, about me, sessions) | `/login`, `/register`, `/account` |
-| Admin: server stats, roles, restrictions, silences, renames, password resets, score wipes, audit log | `/admin` |
+| Admin: server stats, roles, restrictions, silences, renames, password resets, score wipes, bot accounts, audit log | `/admin` |
+
+Sharing a public profile, beatmap set or score link in Discord, Slack or X shows a preview with its stats and player avatar or beatmap cover.
 
 Website sessions are cookies (`HttpOnly`, `SameSite=Lax`, `Secure` on HTTPS). Every form carries an anti-CSRF token: the session's token once logged in, and a double-submit cookie token on the login and registration forms, so another site can't log a visitor into an account of its choosing. Logins are throttled per username and per client address. There is no email delivery, so a forgotten password is reset by an admin, who gets a one-time temporary password to pass on.
 
@@ -150,6 +154,8 @@ shrine user recalc                 # recompute pp/statistics from stored scores
 ```
 
 Chat bot commands (PM `Shrine` or use them in a channel): `!help`, `!roll`, `!stats [user]`, `!last`, `!with <mods/acc>` after `/np`. Staff also get `!alert <text>`.
+
+For your own chat integrations, create a [bot account](docs/bots.md) in `/admin/bots` or with `shrine bot add <name>`. Managed bots use a dedicated chat API, not a game login.
 
 ## Scoring rules
 

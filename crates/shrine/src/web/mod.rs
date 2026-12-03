@@ -1,6 +1,7 @@
 //! HTTP front door: dispatches by subdomain the way stable expects
 //! (`c*.` bancho, `a.` avatars, `b.` beatmap assets, everything else web/API).
 
+mod botapi;
 pub mod form;
 mod register;
 pub mod site;
@@ -47,6 +48,7 @@ pub fn router(app: AppState, tls: bool) -> Router {
         .route("/banners/{id}", get(banner))
         .merge(site::router())
         .merge(stable::router())
+        .merge(botapi::router())
         .merge(crate::lazer::router())
         .fallback(|| async { site::SiteError::NotFound })
         .with_state(app.clone());

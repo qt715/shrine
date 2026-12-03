@@ -222,7 +222,7 @@ pub async fn leaderboard_conn(
             "SELECT * FROM (
                 {SELECT}, ROW_NUMBER() OVER (PARTITION BY s.user_id ORDER BY s.score DESC, s.id) AS rn
                 FROM scores s JOIN users u ON u.id = s.user_id
-                WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = ? AND s.passed = 1 AND s.unranked = 0 AND (u.privileges & 1) = 1{filter}
+                WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = ? AND s.passed = 1 AND s.unranked = 0 AND (u.privileges & 1) = 1 AND NOT u.is_bot{filter}
              ) WHERE rn = 1 ORDER BY score DESC, id LIMIT ?",
             SELECT = "SELECT s.*, u.username, u.country"
         );
@@ -239,7 +239,7 @@ pub async fn leaderboard_conn(
          FROM best_scores b
          JOIN users u ON u.id = b.user_id
          JOIN scores s ON s.id = b.score_id
-         WHERE b.beatmap_md5 = ? AND b.mode = ? AND b.client = ? AND (u.privileges & 1) = 1{filter}
+         WHERE b.beatmap_md5 = ? AND b.mode = ? AND b.client = ? AND (u.privileges & 1) = 1 AND NOT u.is_bot{filter}
          ORDER BY b.score DESC, b.score_id ASC
          LIMIT ?"
     );
@@ -269,7 +269,7 @@ pub async fn stable_getscores(
             "SELECT id, username, score, max_combo, n50, n100, n300, nmiss, nkatu, ngeki, perfect, mods, user_id, created_at, has_replay FROM (
                 {SELECT_STABLE}, ROW_NUMBER() OVER (PARTITION BY s.user_id ORDER BY s.score DESC, s.id) AS rn
                 FROM scores s JOIN users u ON u.id = s.user_id
-                WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = 'stable' AND s.passed = 1 AND s.unranked = 0 AND (u.privileges & 1) = 1{filter}
+                WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = 'stable' AND s.passed = 1 AND s.unranked = 0 AND (u.privileges & 1) = 1 AND NOT u.is_bot{filter}
              ) WHERE rn = 1 ORDER BY score DESC, id LIMIT ?"
         );
         let mut q = sqlx::query_as::<_, StableScoreRow>(AssertSqlSafe(sql)).bind(md5).bind(i64::from(mode));
@@ -285,7 +285,7 @@ pub async fn stable_getscores(
              FROM best_scores b
              JOIN users u ON u.id = b.user_id
              JOIN scores s ON s.id = b.score_id
-             WHERE b.beatmap_md5 = ? AND b.mode = ? AND b.client = 'stable' AND (u.privileges & 1) = 1{filter}
+             WHERE b.beatmap_md5 = ? AND b.mode = ? AND b.client = 'stable' AND (u.privileges & 1) = 1 AND NOT u.is_bot{filter}
              ORDER BY b.score DESC, b.score_id ASC
              LIMIT ?"
         );
@@ -302,7 +302,7 @@ pub async fn stable_getscores(
     let pb = if let Scope::Mods(m) = scope {
         let sql = format!(
             "{SELECT_STABLE} FROM scores s JOIN users u ON u.id = s.user_id
-             WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = 'stable' AND s.user_id = ? AND s.passed = 1 AND s.unranked = 0 AND s.mods = ?
+             WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = 'stable' AND s.user_id = ? AND s.passed = 1 AND s.unranked = 0 AND s.mods = ? AND NOT u.is_bot
              ORDER BY s.score DESC, s.id LIMIT 1"
         );
         if let Some(best) = sqlx::query_as::<_, StableScoreRow>(AssertSqlSafe(sql))
@@ -315,7 +315,7 @@ pub async fn stable_getscores(
         {
             let (rank,): (i64,) = sqlx::query_as(
                 "SELECT COUNT(DISTINCT s.user_id) + 1 FROM scores s JOIN users u ON u.id = s.user_id
-                 WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = 'stable' AND s.passed = 1 AND s.unranked = 0 AND (u.privileges & 1) = 1
+                 WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = 'stable' AND s.passed = 1 AND s.unranked = 0 AND (u.privileges & 1) = 1 AND NOT u.is_bot
                    AND s.user_id != ? AND s.score > ? AND s.mods = ?",
             )
             .bind(md5)
@@ -334,11 +334,11 @@ pub async fn stable_getscores(
             "{SELECT_STABLE},
                 (SELECT COUNT(*) + 1 FROM best_scores r JOIN users ru ON ru.id = r.user_id
                  WHERE r.beatmap_md5 = b.beatmap_md5 AND r.mode = b.mode AND r.client = b.client
-                   AND (ru.privileges & 1) = 1 AND r.user_id != b.user_id AND r.score > b.score) AS pb_rank
+                   AND (ru.privileges & 1) = 1 AND NOT ru.is_bot AND r.user_id != b.user_id AND r.score > b.score) AS pb_rank
              FROM best_scores b
              JOIN scores s ON s.id = b.score_id
              JOIN users u ON u.id = b.user_id
-             WHERE b.beatmap_md5 = ? AND b.mode = ? AND b.client = 'stable' AND b.user_id = ?"
+             WHERE b.beatmap_md5 = ? AND b.mode = ? AND b.client = 'stable' AND b.user_id = ? AND NOT u.is_bot"
         );
         sqlx::query_as::<_, StablePersonalBestRow>(AssertSqlSafe(sql))
             .bind(md5)
@@ -388,11 +388,11 @@ pub async fn personal_best_conn(
             "SELECT s.*, u.username, u.country,
                 (SELECT COUNT(*) + 1 FROM best_scores r JOIN users ru ON ru.id = r.user_id
                  WHERE r.beatmap_md5 = b.beatmap_md5 AND r.mode = b.mode AND r.client = b.client
-                   AND (ru.privileges & 1) = 1 AND r.user_id != b.user_id AND r.score > b.score) AS pb_rank
+                   AND (ru.privileges & 1) = 1 AND NOT ru.is_bot AND r.user_id != b.user_id AND r.score > b.score) AS pb_rank
              FROM best_scores b
              JOIN scores s ON s.id = b.score_id
              JOIN users u ON u.id = b.user_id
-             WHERE b.beatmap_md5 = ? AND b.mode = ? AND b.client = ? AND b.user_id = ?",
+             WHERE b.beatmap_md5 = ? AND b.mode = ? AND b.client = ? AND b.user_id = ? AND NOT u.is_bot",
         )
         .bind(md5)
         .bind(i64::from(mode))
@@ -404,7 +404,7 @@ pub async fn personal_best_conn(
     }
     let m = mods.unwrap();
     let sql = format!(
-        "{SELECT} WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = ? AND s.user_id = ? AND s.passed = 1 AND s.unranked = 0 AND s.mods = ?
+        "{SELECT} WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = ? AND s.user_id = ? AND s.passed = 1 AND s.unranked = 0 AND s.mods = ? AND NOT u.is_bot
          ORDER BY s.score DESC, s.id LIMIT 1"
     );
     let Some(best) = sqlx::query_as::<_, ScoreRow>(AssertSqlSafe(sql))
@@ -420,7 +420,7 @@ pub async fn personal_best_conn(
     };
     let (rank,): (i64,) = sqlx::query_as(
         "SELECT COUNT(DISTINCT s.user_id) + 1 FROM scores s JOIN users u ON u.id = s.user_id
-         WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = ? AND s.passed = 1 AND s.unranked = 0 AND (u.privileges & 1) = 1
+         WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = ? AND s.passed = 1 AND s.unranked = 0 AND (u.privileges & 1) = 1 AND NOT u.is_bot
            AND s.user_id != ? AND s.score > ? AND s.mods = ?",
     )
     .bind(md5)
@@ -658,8 +658,27 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
     if new.passed {
         scoring::recalculate_stats_conn(&mut tx, &app.config.beatmaps, new.user_id, i64::from(mode)).await?;
     }
+    let events = match score_webhooks(&mut tx, app, map, &new, id, pp).await {
+        Ok(events) => events,
+        Err(error) => {
+            tracing::warn!(id, %error, "could not determine score webhook events");
+            None
+        }
+    };
     tx.commit().await?;
     app.beatmaps.record_play_in_cache(map.id, new.passed);
+    if let Some((score, first_place, position)) = events {
+        use crate::webhooks::Event;
+        match (first_place, position) {
+            (true, Some(position)) => {
+                app.webhooks.emit(Event::FirstPlace(score.clone()));
+                app.webhooks.emit(Event::TopPlay { score, position });
+            }
+            (true, None) => app.webhooks.emit(Event::FirstPlace(score)),
+            (false, Some(position)) => app.webhooks.emit(Event::TopPlay { score, position }),
+            (false, None) => unreachable!("no qualifying event"),
+        }
+    }
 
     if let Some(data) = replay {
         tokio::fs::write(replay_path(app, id), data).await?;
@@ -702,6 +721,73 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
         None
     };
     Ok(Submitted { id, pp, previous_best, new_best, stats_before, stats_after })
+}
+
+async fn score_webhooks(
+    conn: &mut sqlx::SqliteConnection,
+    app: &AppState,
+    map: &Beatmap,
+    new: &NewScore,
+    id: i64,
+    pp: f64,
+) -> Result<Option<(crate::webhooks::Score, bool, Option<i64>)>> {
+    use crate::{beatmaps::status, webhooks::Kind};
+    let first_place =
+        app.webhooks.enabled(Kind::FirstPlace) && new.passed && !new.unranked && matches!(map.status, status::RANKED | status::APPROVED);
+    let top_play = app.webhooks.enabled(Kind::TopPlay) && pp > 0.0;
+    // The score triggers update both projections in this transaction. Checking after commit
+    // could miss a qualifying score if another submission overtakes it first.
+    let first = first_place
+        && sqlx::query_scalar::<_, i64>("SELECT score_id FROM map_firsts WHERE beatmap_md5 = ? AND mode = ? AND client = ?")
+            .bind(&map.md5)
+            .bind(new.mode)
+            .bind(new.client)
+            .fetch_optional(&mut *conn)
+            .await?
+            == Some(id);
+    let position: Option<i64> = if top_play {
+        sqlx::query_scalar(
+            "SELECT position FROM (
+                SELECT bp.score_id, ROW_NUMBER() OVER (ORDER BY bp.pp DESC, bp.score_id) AS position
+                FROM user_best_pp bp
+                JOIN beatmaps b ON b.md5 = bp.beatmap_md5
+                WHERE bp.user_id = ? AND bp.mode = ? AND (b.status IN (1, 2) OR (b.status = 4 AND ?))
+                ORDER BY bp.pp DESC, bp.score_id LIMIT 10
+            ) WHERE score_id = ?",
+        )
+        .bind(new.user_id)
+        .bind(new.mode)
+        .bind(app.config.beatmaps.pp_for_loved)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+    } else {
+        None
+    };
+    if !first && position.is_none() {
+        return Ok(None);
+    }
+    let name: Option<String> = sqlx::query_scalar("SELECT username FROM users WHERE id = ? AND privileges & 1 != 0")
+        .bind(new.user_id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(name.map(|username| {
+        (
+            crate::webhooks::Score {
+                score_id: id,
+                user_id: new.user_id,
+                username,
+                beatmap_id: map.id,
+                beatmap_name: map.full_name(),
+                mode: new.mode,
+                client: new.client,
+                score: new.score,
+                pp,
+            },
+            first,
+            position,
+        )
+    }))
 }
 
 #[cfg(test)]

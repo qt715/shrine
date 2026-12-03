@@ -367,7 +367,7 @@ pub fn pp_table(path: &Path, mode: u8, mods: u32, accuracies: &[f64]) -> Result<
 
 /// [`recalculate_stats`] for every player and mode. Returns the number of players.
 pub async fn recalculate_all(db: &SqlitePool, config: &BeatmapConfig) -> Result<usize> {
-    let users: Vec<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE id != 1").fetch_all(db).await?;
+    let users: Vec<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE NOT is_bot").fetch_all(db).await?;
     for (id,) in &users {
         for mode in 0..4 {
             recalculate_stats(db, config, *id, mode).await?;
@@ -456,9 +456,9 @@ pub async fn load_mode_stats(db: &SqlitePool, user_id: i64, mode: i64) -> Result
         "SELECT s.*,
                 CASE WHEN s.pp > 0 THEN (
                     SELECT COUNT(*) + 1 FROM user_stats o JOIN users u ON u.id = o.user_id
-                    WHERE o.mode = s.mode AND o.pp > s.pp AND (u.privileges & 1) = 1
+                    WHERE o.mode = s.mode AND o.pp > s.pp AND (u.privileges & 1) = 1 AND NOT u.is_bot
                 ) ELSE 0 END AS rank
-         FROM user_stats s WHERE s.user_id = ? AND s.mode = ?",
+         FROM user_stats s JOIN users subject ON subject.id = s.user_id WHERE s.user_id = ? AND s.mode = ? AND NOT subject.is_bot",
     )
     .bind(user_id)
     .bind(mode)
@@ -492,9 +492,9 @@ pub async fn load_stats(db: &SqlitePool, user_id: i64) -> Result<[ModeStats; 4]>
         "SELECT s.*,
                 CASE WHEN s.pp > 0 THEN (
                     SELECT COUNT(*) + 1 FROM user_stats o JOIN users u ON u.id = o.user_id
-                    WHERE o.mode = s.mode AND o.pp > s.pp AND (u.privileges & 1) = 1
+                    WHERE o.mode = s.mode AND o.pp > s.pp AND (u.privileges & 1) = 1 AND NOT u.is_bot
                 ) ELSE 0 END AS rank
-         FROM user_stats s WHERE s.user_id = ?",
+         FROM user_stats s JOIN users subject ON subject.id = s.user_id WHERE s.user_id = ? AND NOT subject.is_bot",
     )
     .bind(user_id)
     .fetch_all(db)

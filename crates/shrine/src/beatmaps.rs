@@ -13,6 +13,7 @@ use sqlx::{AssertSqlSafe, FromRow, SqlitePool};
 use crate::config::{BeatmapConfig, Config};
 use crate::crypto::md5_hex;
 use crate::online::now;
+use crate::webhooks::{Event, Kind, Webhooks};
 
 /// osu!api v2 ranked status values.
 pub mod status {
@@ -159,6 +160,7 @@ pub struct Beatmaps {
     /// Bounded in-memory cache of parsed `rosu_pp::Beatmap` keyed by `(beatmap_id, md5)`.
     pp_map_cache: DashMap<(i64, String), Arc<rosu_pp::Beatmap>>,
     pub policy: RankPolicy,
+    pub(crate) webhooks: Webhooks,
 }
 
 const NEGATIVE_TTL: Duration = Duration::from_secs(600);
@@ -185,6 +187,7 @@ impl Beatmaps {
             set_json_cache: DashMap::new(),
             pp_map_cache: DashMap::new(),
             policy: RankPolicy::new(&config.beatmaps),
+            webhooks: Webhooks::default(),
         }
     }
 
@@ -368,6 +371,8 @@ impl Beatmaps {
             .bind(ts)
             .execute(&mut *tx)
             .await?;
+        let notify = self.webhooks.enabled(Kind::RankedStatus);
+        let mut changes = Vec::new();
         let empty = Vec::new();
         for b in set["beatmaps"].as_array().unwrap_or(&empty) {
             let (Some(id), Some(md5)) = (b["id"].as_i64(), b["checksum"].as_str()) else {
@@ -380,6 +385,15 @@ impl Beatmaps {
             let creator = s(&set["creator"]);
             let version = s(&b["version"]);
             let filename = osu_filename(&artist, &title, &creator, &version);
+            let official = b["ranked"].as_i64().unwrap_or(status::PENDING);
+            let served = self.policy.status(official, f(&b["difficulty_rating"]));
+            if notify {
+                let previous: Option<i64> =
+                    sqlx::query_scalar("SELECT status FROM beatmaps WHERE id = ?").bind(id).fetch_optional(&mut *tx).await?;
+                if let Some(previous) = previous.filter(|&previous| previous != served) {
+                    changes.push(Event::RankedStatus { beatmap_id: id, beatmapset_id: set_id, old_status: previous, new_status: served });
+                }
+            }
             // A re-uploaded difficulty keeps its id but changes md5; the old
             // md5 row must go or the UNIQUE(md5) of another id could collide.
             sqlx::query("DELETE FROM beatmaps WHERE md5 = ? AND id != ?").bind(md5).bind(id).execute(&mut *tx).await?;
@@ -395,7 +409,7 @@ impl Beatmaps {
             .bind(id)
             .bind(set_id)
             .bind(md5)
-            .bind(self.policy.status(b["ranked"].as_i64().unwrap_or(status::PENDING), f(&b["difficulty_rating"])))
+            .bind(served)
             .bind(b["mode_int"].as_i64().unwrap_or(0))
             .bind(&artist)
             .bind(&title)
@@ -412,7 +426,7 @@ impl Beatmaps {
             .bind(f(&b["difficulty_rating"]))
             .bind(s(&b["last_updated"]))
             .bind(ts)
-            .bind(b["ranked"].as_i64().unwrap_or(status::PENDING))
+            .bind(official)
             .execute(&mut *tx)
             .await?;
         }
@@ -420,6 +434,9 @@ impl Beatmaps {
         self.set_json_cache.remove(&set_id);
         self.by_id_cache.retain(|_, m| m.set_id != set_id);
         self.by_md5_cache.retain(|_, m| m.set_id != set_id);
+        for event in changes {
+            self.webhooks.emit(event);
+        }
         let mut set = set;
         self.policy.apply_to_set(&mut set);
         Ok(Some(set))
@@ -428,11 +445,11 @@ impl Beatmaps {
     /// Re-derives served statuses of every cached difficulty after `rank_all` or
     /// its cap changed. Returns how many difficulties changed status.
     pub async fn apply_rank_policy(&self) -> Result<u64> {
-        let rows: Vec<(i64, i64, f64, i64)> =
-            sqlx::query_as("SELECT id, official_status, stars, status FROM beatmaps").fetch_all(&self.db).await?;
+        let rows: Vec<(i64, i64, i64, f64, i64)> =
+            sqlx::query_as("SELECT id, set_id, official_status, stars, status FROM beatmaps").fetch_all(&self.db).await?;
         let mut tx = self.db.begin().await?;
         let mut changed = 0;
-        for (id, official, stars, current) in rows {
+        for &(id, _, official, stars, current) in &rows {
             let served = self.policy.status(official, stars);
             if served != current {
                 sqlx::query("UPDATE beatmaps SET status = ? WHERE id = ?").bind(served).bind(id).execute(&mut *tx).await?;
@@ -444,6 +461,14 @@ impl Beatmaps {
             self.by_id_cache.clear();
             self.by_md5_cache.clear();
             self.set_json_cache.clear();
+            if self.webhooks.enabled(Kind::RankedStatus) {
+                for (beatmap_id, beatmapset_id, official, stars, old_status) in rows {
+                    let new_status = self.policy.status(official, stars);
+                    if old_status != new_status {
+                        self.webhooks.emit(Event::RankedStatus { beatmap_id, beatmapset_id, old_status, new_status });
+                    }
+                }
+            }
         }
         Ok(changed)
     }

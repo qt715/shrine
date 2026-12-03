@@ -295,6 +295,7 @@ async fn register(State(app): State<AppState>, headers: HeaderMap, Form(mut f): 
     }
     let id = users::create(&app.db, &f.username, &f.email, &f.password, &f.country).await?;
     crate::throttle::REGISTRATIONS.record(&crate::throttle::registration_keys(crate::web::client_ip()));
+    app.webhooks.emit(crate::webhooks::Event::Registration { user_id: id, username: f.username });
     let cookie = session::start(&app, id, agent(&headers)).await?;
     Ok(([(header::SET_COOKIE, cookie)], Redirect::to(&format!("/users/{id}"))).into_response())
 }

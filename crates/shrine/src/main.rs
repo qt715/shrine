@@ -2,6 +2,7 @@
 
 mod bancho;
 mod beatmaps;
+mod bots;
 mod certs;
 mod chat;
 mod commands;
@@ -21,6 +22,7 @@ mod throttle;
 mod username_chars;
 mod users;
 mod web;
+mod webhooks;
 
 // musl's allocator (the static release build) is ~30% slower on Shrine's request mix and
 // holds more memory; mimalloc is faster on both libcs and returns memory to the OS.
@@ -71,6 +73,9 @@ enum Command {
     /// Manage accounts.
     #[command(subcommand)]
     User(UserCommand),
+    /// Manage chat bot accounts.
+    #[command(subcommand)]
+    Bot(BotCommand),
 }
 
 #[derive(Subcommand)]
@@ -97,6 +102,23 @@ enum UserCommand {
     Country { username: String, country: String },
     /// Recalculate pp and statistics for every account.
     Recalc,
+}
+
+#[derive(Subcommand)]
+enum BotCommand {
+    /// Create a bot and print its API token once.
+    Add {
+        name: String,
+        /// Username of the player who owns this bot.
+        #[arg(long)]
+        owner: Option<String>,
+    },
+    /// Replace the API token and print the new token once.
+    Token { name: String },
+    /// List active bot accounts.
+    List,
+    /// Retire a bot and revoke its token. Its username stays reserved.
+    Remove { name: String },
 }
 
 fn password_arg(password: Option<String>) -> Result<String> {
@@ -138,11 +160,14 @@ async fn main() -> Result<()> {
         }
         Command::Serve => serve(Config::load(&cli.config)?).await,
         Command::User(cmd) => user_command(Config::load(&cli.config)?, cmd).await,
+        Command::Bot(cmd) => bot_command(Config::load(&cli.config)?, cmd).await,
     }
 }
 
 async fn serve(config: Config) -> Result<()> {
     let app = state::App::new(config).await?;
+    app.webhooks.start(&app.config)?;
+    bots::BotChat::refresh(&app).await?;
     tokio::spawn(images::migrate(app.clone()));
     let router = |tls: bool| {
         web::router(app.clone(), tls).layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
@@ -165,6 +190,7 @@ async fn serve(config: Config) -> Result<()> {
     }
     tokio::spawn(bancho::reap_idle_sessions(app.clone()));
     tokio::spawn(lazer::session::reap(app.clone()));
+    tokio::spawn(bots::refresh_loop(app.clone()));
 
     let mut tasks = tokio::task::JoinSet::new();
     if let Some(http) = &app.config.http {
@@ -194,6 +220,9 @@ async fn serve(config: Config) -> Result<()> {
         }
     }
     tracing::info!("{} is up for domain {}", app.config.server.name, app.config.domain);
+    if app.webhooks.enabled(webhooks::Kind::ServerStart) {
+        app.webhooks.emit(webhooks::Event::ServerStart { name: app.config.server.name.clone(), domain: app.config.domain.clone() });
+    }
     tokio::select! {
         result = tasks.join_next() => {
             result.context("no listeners")???;
@@ -205,7 +234,8 @@ async fn serve(config: Config) -> Result<()> {
 
 async fn user_command(config: Config, cmd: UserCommand) -> Result<()> {
     let db = state::open_db(&config).await?;
-    let find = async |name: &str| users::by_name(&db, name).await?.with_context(|| format!("no user named {name}"));
+    let find =
+        async |name: &str| users::by_name(&db, name).await?.filter(|user| !user.is_bot).with_context(|| format!("no player named {name}"));
     match cmd {
         UserCommand::Add { username, email, password, country } => {
             users::validate_username(&username).map_err(anyhow::Error::msg)?;
@@ -252,6 +282,32 @@ async fn user_command(config: Config, cmd: UserCommand) -> Result<()> {
         UserCommand::Recalc => {
             println!("recalculated {} users", scoring::recalculate_all(&db, &config.beatmaps).await?);
         }
+    }
+    Ok(())
+}
+
+async fn bot_command(config: Config, cmd: BotCommand) -> Result<()> {
+    let db = state::open_db(&config).await?;
+    if let BotCommand::List = cmd {
+        println!("ID\tName\tOwner");
+        for (id, name, owner) in bots::list(&db).await? {
+            println!("{id}\t{name}\t{}", owner.as_deref().unwrap_or("—"));
+        }
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    let token = match cmd {
+        BotCommand::Add { name, owner } => Some(bots::create(&mut tx, &name, owner.as_deref()).await?.1),
+        BotCommand::Token { name } => Some(bots::rotate(&mut tx, &name).await?.1),
+        BotCommand::Remove { name } => {
+            bots::remove(&mut tx, &name).await?;
+            None
+        }
+        BotCommand::List => unreachable!(),
+    };
+    tx.commit().await?;
+    if let Some(token) = token {
+        println!("{token}");
     }
     Ok(())
 }

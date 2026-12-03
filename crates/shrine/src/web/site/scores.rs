@@ -10,7 +10,7 @@ use axum::{
 use maud::{Markup, html};
 use serde_json::Value;
 
-use super::{PageResult, SiteError, fmt, layout, session::Viewer};
+use super::{PageMeta, PageResult, SiteError, fmt, layout_with_meta, session::Viewer};
 use crate::{
     scores::{self, ScoreRow},
     state::AppState,
@@ -32,13 +32,14 @@ pub fn router() -> Router<AppState> {
     Router::new().route("/scores/{id}", get(detail)).route("/scores/{id}/download", get(download))
 }
 
-async fn visible_score(app: &AppState, viewer: &Viewer, id: i64) -> Result<ScoreRow, SiteError> {
+async fn visible_score(app: &AppState, viewer: &Viewer, id: i64) -> Result<(ScoreRow, bool), SiteError> {
     let score = scores::by_id(&app.db, id).await?.ok_or(SiteError::NotFound)?;
     let owner = users::by_id(&app.db, score.user_id).await?.ok_or(SiteError::NotFound)?;
-    if owner.privileges & users::privileges::UNRESTRICTED == 0 && !viewer.0.as_ref().is_some_and(|v| v.is_admin()) {
+    let restricted = owner.privileges & users::privileges::UNRESTRICTED == 0;
+    if restricted && !viewer.0.as_ref().is_some_and(|v| v.is_admin()) {
         return Err(SiteError::NotFound);
     }
-    Ok(score)
+    Ok((score, restricted))
 }
 
 /// Hit-result names are ruleset-specific in lazer; retain every supplied result.
@@ -114,7 +115,7 @@ pub fn leaderboard_row(score: &ScoreRow, rank: i64) -> Markup {
 }
 
 async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>) -> PageResult {
-    let score = visible_score(&app, &viewer, id).await?;
+    let (score, restricted) = visible_score(&app, &viewer, id).await?;
     let map = app.beatmaps.by_id(score.beatmap_id).await?.ok_or(SiteError::NotFound)?;
     let best = if map.has_leaderboard() {
         scores::personal_best(&app.db, &score.beatmap_md5, score.mode as u8, &score.client, score.user_id, None).await?
@@ -123,13 +124,10 @@ async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>
     };
     let exact =
         chrono::DateTime::from_timestamp(score.created_at, 0).map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string()).unwrap_or_default();
-    Ok(layout(
-        &app,
-        &viewer,
-        &format!("{}’s score", score.username),
-        html! {
+    let cover = fmt::beatmap_cover(map.set_id);
+    let body = html! {
             a href=(fmt::beatmap_url(&map)) {
-                img.score-map-cover src={ "https://assets.ppy.sh/beatmaps/" (map.set_id) "/covers/cover.jpg" } alt="";
+                img.score-map-cover src=(cover) alt="";
             }
             p.muted { (map.artist) " — " (fmt::mode_name(score.mode)) }
             h1 { a href=(fmt::beatmap_url(&map)) { (map.title) } }
@@ -164,8 +162,28 @@ async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>
                 }
                 @if score.has_replay { p.score-result { a.button href={ "/scores/" (score.id) "/download" } { "Download replay" } } }
             }
-        },
-    ))
+    };
+    let title = format!("{}’s score", score.username);
+    let preview_title = (!restricted).then(|| format!("{} on {} – {} [{}]", score.username, map.artist, map.title, map.version));
+    let meta = preview_title.as_deref().map(|title| PageMeta {
+        title,
+        description: format!(
+            "{} · {} · {} score · {} · {}× combo · {}",
+            fmt::grade_label(&score.grade, score.passed),
+            fmt::pp(score.pp),
+            fmt::number(score.score),
+            fmt::accuracy(score.accuracy),
+            fmt::number(score.max_combo),
+            fmt::mods_text(&score),
+        ),
+        url: format!("{}/scores/{id}", crate::web::base_url(&app.config)),
+        image: cover,
+        image_size: None,
+        kind: "website",
+        card: "summary_large_image",
+        theme_color: None,
+    });
+    Ok(layout_with_meta(&app, &viewer, &title, meta, body))
 }
 
 fn mod_settings(score: &ScoreRow) -> Vec<String> {
@@ -195,7 +213,7 @@ fn replay_filename(player: &str, artist: &str, title: &str, diff: &str, timestam
 }
 
 async fn download(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>) -> Result<Response, SiteError> {
-    let score = visible_score(&app, &viewer, id).await?;
+    let (score, _) = visible_score(&app, &viewer, id).await?;
     let data = scores::replay_bytes(&app, &score).await?.ok_or(SiteError::NotFound)?;
     let map = app.beatmaps.by_id(score.beatmap_id).await?.ok_or(SiteError::NotFound)?;
     let name = replay_filename(&score.username, &map.artist, &map.title, &map.version, score.created_at);

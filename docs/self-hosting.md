@@ -98,3 +98,34 @@ Tailscale has no wildcard names, so Shrine keeps its own CA and every player imp
 Abuse limits are built in: each address gets 8 failed logins per account and 40 overall per 15 minutes (website and both clients), and 5 new accounts per hour. Password checks run at most two at a time, so login floods can't exhaust memory.
 
 `behind_proxy = true` (set by `--behind-proxy`) makes Shrine link to `https://` and take the player's IP from the last `X-Forwarded-For` entry. Only use it with a proxy in front: the port must not be reachable directly. Other architectures: build with `cargo build --release` (Rust 1.100) and copy `target/release/shrine`.
+
+### Outgoing webhooks
+
+Add one `[[webhooks]]` entry to `shrine.toml` for each destination and restart Shrine. With no entries, webhooks are off. Keep the URLs private: a Discord webhook URL, for example, lets anyone who has it post to its channel.
+
+```toml
+[[webhooks]]
+url = "https://discord.com/api/webhooks/WEBHOOK_ID/WEBHOOK_TOKEN"
+events = ["registration", "first_place", "top_play"]
+format = "discord" # default; sends one embed per event
+
+[[webhooks]]
+url = "https://alerts.example.com/shrine"
+events = ["server_start", "admin_action", "ranked_status"]
+format = "json"
+```
+
+Destinations must use HTTP or HTTPS. Shrine does not follow redirects. Delivery is best effort: it retries temporary failures, respects Discord rate limits, and drops new events if the queue fills. A receiver may see the same event twice if it processed a request before Shrine timed out.
+
+JSON requests have three fields: `event` (one of the names below), `timestamp` (UTC RFC 3339), and `data`:
+
+| Event | When it fires | `data` fields |
+|---|---|---|
+| `registration` | An account is created in-game or on the website | `user_id`, `username` |
+| `first_place` | A score becomes the highest on a ranked or approved difficulty for its mode and client | `score_id`, `user_id`, `username`, `beatmap_id`, `beatmap_name`, `mode`, `client`, `score`, `pp` |
+| `top_play` | A new score enters the player's top 10 by pp in that mode, using one score per difficulty across both clients | Same as `first_place`, plus `position` (1–10) |
+| `ranked_status` | A known difficulty's status changes after a mirror refresh or ranking settings change | `beatmap_id`, `beatmapset_id`, `old_status`, `new_status` |
+| `admin_action` | A website admin action is recorded | `actor_id`, `user_id` (target), `action`, `detail` |
+| `server_start` | Shrine starts listening | `name`, `domain` |
+
+`client` is `stable` or `lazer`. `mode` uses 0–3 for osu!, taiko, catch and mania. Status codes are -2 graveyard, -1 WIP, 0 pending, 1 ranked, 2 approved, 3 qualified and 4 loved. Admin actions are `restrict`, `unrestrict`, `silence` (including unsilencing), `rename`, `password`, `wipe` and `role`. Payloads never include email addresses, passwords or webhook URLs.

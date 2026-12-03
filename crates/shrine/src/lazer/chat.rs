@@ -85,7 +85,7 @@ fn sender_json(config: &Config, sender: &Identity) -> Value {
         "username": sender.username,
         "country_code": sender.country,
         "avatar_url": j::avatar_url(config, sender.id.into()),
-        "is_bot": sender.id == users::BOT_ID,
+        "is_bot": sender.is_bot,
     })
 }
 
@@ -162,7 +162,9 @@ pub async fn list_channels(State(app): State<AppState>, _user: BearerUser) -> Re
 pub async fn get_channel(State(app): State<AppState>, user: BearerUser, Path(id): Path<i64>) -> Response {
     if let Some(partner_id) = pm_partner(&app, id, user.id) {
         let Ok(Some(partner)) = users::by_id(&app.db, i64::from(partner_id)).await else { return not_found() };
-        let users = vec![j::compact_user(&app, partner.id, &partner.username, &partner.country)];
+        let mut user = j::compact_user(&app, partner.id, &partner.username, &partner.country);
+        user["is_bot"] = json!(partner.is_bot);
+        let users = vec![user];
         return Json(json!({"channel": pm_channel_json(&app.config, id, &partner), "users": users})).into_response();
     }
     let Some(ch) = app.online.channel_by_id(id) else { return not_found() };
@@ -202,13 +204,13 @@ pub async fn leave_channel(State(app): State<AppState>, user: BearerUser, Path((
     StatusCode::NO_CONTENT.into_response()
 }
 
-type MessageRow = (i64, i64, String, String, String, i64);
+type MessageRow = (i64, i64, String, String, bool, String, i64);
 
 fn rows_to_json(config: &Config, rows: Vec<MessageRow>, channel_id: i64) -> Vec<Value> {
     rows.into_iter()
         .rev()
-        .map(|(id, sender_id, username, country, content, ts)| {
-            let sender = Identity { id: sender_id as i32, username, country, client_privileges: 0, is_staff: false };
+        .map(|(id, sender_id, username, country, is_bot, content, ts)| {
+            let sender = Identity { id: sender_id as i32, username, country, client_privileges: 0, is_staff: false, is_bot };
             message_json(config, id, channel_id, &sender, &content, ts)
         })
         .collect()
@@ -217,7 +219,7 @@ fn rows_to_json(config: &Config, rows: Vec<MessageRow>, channel_id: i64) -> Vec<
 async fn history(app: &AppState, me: i32, channel_id: i64) -> anyhow::Result<Option<Vec<Value>>> {
     let rows: Vec<MessageRow> = if let Some(partner) = pm_partner(app, channel_id, me) {
         sqlx::query_as(
-            "SELECT m.id, m.sender_id, u.username, u.country, m.content, m.created_at FROM messages m JOIN users u ON u.id = m.sender_id
+            "SELECT m.id, m.sender_id, u.username, u.country, u.is_bot, m.content, m.created_at FROM messages m JOIN users u ON u.id = m.sender_id
              WHERE m.channel IS NULL AND ((m.sender_id = ? AND m.target_id = ?) OR (m.sender_id = ? AND m.target_id = ?))
              ORDER BY m.id DESC LIMIT 50",
         )
@@ -230,7 +232,7 @@ async fn history(app: &AppState, me: i32, channel_id: i64) -> anyhow::Result<Opt
     } else if let Some(ch) = app.online.channel_by_id(channel_id) {
         let name = ch.lock().name.clone();
         sqlx::query_as(
-            "SELECT m.id, m.sender_id, u.username, u.country, m.content, m.created_at FROM messages m JOIN users u ON u.id = m.sender_id
+            "SELECT m.id, m.sender_id, u.username, u.country, u.is_bot, m.content, m.created_at FROM messages m JOIN users u ON u.id = m.sender_id
              WHERE m.channel = ? ORDER BY m.id DESC LIMIT 50",
         )
         .bind(name)
@@ -351,8 +353,8 @@ pub async fn updates(State(app): State<AppState>, user: BearerUser, Query(q): Qu
         }
     }
     // Unread PMs (e.g. received while offline) open their channels.
-    let rows: Vec<(i64, i64, String, String, String, i64)> = sqlx::query_as(
-        "SELECT m.id, m.sender_id, u.username, u.country, m.content, m.created_at FROM messages m JOIN users u ON u.id = m.sender_id
+    let rows: Vec<MessageRow> = sqlx::query_as(
+        "SELECT m.id, m.sender_id, u.username, u.country, u.is_bot, m.content, m.created_at FROM messages m JOIN users u ON u.id = m.sender_id
          WHERE m.target_id = ? AND m.channel IS NULL AND m.id > ? AND m.read = 0 ORDER BY m.id LIMIT 100",
     )
     .bind(user.id)
@@ -361,14 +363,14 @@ pub async fn updates(State(app): State<AppState>, user: BearerUser, Query(q): Qu
     .await
     .unwrap_or_default();
     let mut messages = Vec::new();
-    for (id, sender_id, username, country, content, ts) in rows {
+    for (id, sender_id, username, country, is_bot, content, ts) in rows {
         let channel = pm_channel_id(&app, user.id, sender_id as i32);
         if !presence.iter().any(|p| p["channel_id"] == channel)
             && let Ok(Some(partner)) = users::by_id(&app.db, sender_id).await
         {
             presence.push(pm_channel_json(&app.config, channel, &partner));
         }
-        let sender = Identity { id: sender_id as i32, username, country, client_privileges: 0, is_staff: false };
+        let sender = Identity { id: sender_id as i32, username, country, client_privileges: 0, is_staff: false, is_bot };
         messages.push(message_json(&app.config, id, channel, &sender, &content, ts));
     }
     Json(json!({"presence": presence, "messages": messages, "silences": []})).into_response()

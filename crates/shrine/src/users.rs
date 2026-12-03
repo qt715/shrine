@@ -31,6 +31,7 @@ pub struct User {
     pub created_at: i64,
     pub last_seen: i64,
     pub userpage: String,
+    pub is_bot: bool,
 }
 
 impl User {
@@ -39,7 +40,7 @@ impl User {
     }
 
     pub fn can_login(&self) -> bool {
-        self.privileges & privileges::UNRESTRICTED != 0 && self.id != i64::from(BOT_ID)
+        self.privileges & privileges::UNRESTRICTED != 0 && !self.is_bot
     }
 
     pub fn is_staff(&self) -> bool {
@@ -242,6 +243,9 @@ pub struct AuthCache {
 
 impl AuthCache {
     pub async fn verify(&self, user: &User, password_md5: &str) -> bool {
+        if user.is_bot {
+            return false;
+        }
         let md5 = password_md5.to_ascii_lowercase();
         if let Some(entry) = self.verified.get(&user.id)
             && entry.0 == user.password_hash

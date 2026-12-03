@@ -1,7 +1,7 @@
 //! Server moderation, with explicit confirmation and an audit trail.
 use super::{Admin, PageResult, SiteError, Viewer, account, fmt, layout, session};
 use crate::{
-    crypto,
+    bots, crypto,
     online::now,
     scores, scoring,
     state::AppState,
@@ -20,7 +20,12 @@ pub const CSS: &str = ".admin-heading{display:flex;gap:16px;align-items:center;m
 pub const JS: &str = "";
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/admin", get(index)).route("/admin/users/{id}", get(user)).route("/admin/users/{id}/{action}", post(action))
+    Router::new()
+        .route("/admin", get(index))
+        .route("/admin/bots", get(bot_index))
+        .route("/admin/bots/{action}", post(bot_action))
+        .route("/admin/users/{id}", get(user))
+        .route("/admin/users/{id}/{action}", post(action))
 }
 
 #[derive(Default, Deserialize)]
@@ -35,7 +40,7 @@ async fn count(app: &AppState, query: &'static str) -> Result<i64, SiteError> {
 }
 
 async fn index(State(app): State<AppState>, Admin(s): Admin, Query(q): Query<Search>) -> PageResult {
-    let players = count(&app, "SELECT COUNT(*) FROM users WHERE id>1").await?;
+    let players = count(&app, "SELECT COUNT(*) FROM users WHERE NOT is_bot").await?;
     let scores = count(&app, "SELECT COUNT(*) FROM scores").await?;
     let today = count(&app, "SELECT COUNT(*) FROM scores WHERE created_at>=unixepoch('now','start of day')").await?;
     let maps = count(&app, "SELECT COUNT(*) FROM beatmaps").await?;
@@ -58,12 +63,13 @@ async fn index(State(app): State<AppState>, Admin(s): Admin, Query(q): Query<Sea
     .await
     .map_err(|e| SiteError::Internal(e.into()))?
     .map_err(|e| SiteError::Internal(e.into()))?;
-    let results: Vec<users::User> =
-        sqlx::query_as("SELECT * FROM users WHERE id>1 AND (instr(lower(username),lower(?))>0 OR CAST(id AS TEXT)=?) ORDER BY id LIMIT 50")
-            .bind(q.q.trim())
-            .bind(q.q.trim())
-            .fetch_all(&app.db)
-            .await?;
+    let results: Vec<users::User> = sqlx::query_as(
+        "SELECT * FROM users WHERE NOT is_bot AND (instr(lower(username),lower(?))>0 OR CAST(id AS TEXT)=?) ORDER BY id LIMIT 50",
+    )
+    .bind(q.q.trim())
+    .bind(q.q.trim())
+    .fetch_all(&app.db)
+    .await?;
     let log: Vec<(String, i64, String, String, String, i64)> = sqlx::query_as("SELECT a.username,l.target_id,t.username,l.action,l.detail,l.created_at FROM admin_log l JOIN users a ON a.id=l.actor_id JOIN users t ON t.id=l.target_id ORDER BY l.id DESC LIMIT 50").fetch_all(&app.db).await?;
     Ok(layout(
         &app,
@@ -84,16 +90,144 @@ async fn index(State(app): State<AppState>, Admin(s): Admin, Query(q): Query<Sea
                     @if results.is_empty() { tr { td colspan="3" { "No matching players." } } }
                 } } }
             }
+            h2 { "Chat bots" }
+            section.card { p { "Create chat-only accounts and manage their API tokens." } a href="/admin/bots" { "Manage bots →" } }
             h2 { "Recent admin actions" }
             section.card.table-scroll { @if log.is_empty() { p.muted { "No admin actions yet." } } @else {
-                table { thead { tr { th { "When" } th { "Actor" } th { "Player" } th { "Action" } th { "Detail" } } } tbody {
+                table { thead { tr { th { "When" } th { "Actor" } th { "Account" } th { "Action" } th { "Detail" } } } tbody {
                     @for (actor,id,target,action,detail,time) in log {
-                        tr { td { (fmt::date(time)) } td { (actor) } td { a href={ "/admin/users/" (id) } { (target) } } td { (action) } td.admin-detail { (detail) } }
+                        tr { td { (fmt::date(time)) } td { (actor) } td { @if action.starts_with("bot.") { (target) } @else { a href={ "/admin/users/" (id) } { (target) } } } td { (action) } td.admin-detail { (detail) } }
                     }
                 } }
             } }
         },
     ))
+}
+
+async fn bot_index(State(app): State<AppState>, Admin(s): Admin) -> PageResult {
+    let bots = bots::list(&app.db).await?;
+    Ok(layout(
+        &app,
+        &Viewer(Some(s.clone())),
+        "Manage bots",
+        html! {
+            p { a href="/admin" { "← Administration" } }
+            h1 { "Chat bots" }
+            p { "Bots can join public chat and send and receive messages with an API token. They cannot log in or play." }
+            section.card {
+                h2 { "Create bot" }
+                form.stacked method="post" action="/admin/bots/add" {
+                    (fmt::csrf_field(&s))
+                    label { span { "Username" } input name="name" required; }
+                    label { span { "Owner username (defaults to you)" } input name="owner"; }
+                    label.admin-confirm { input type="checkbox" name="confirm" value="yes" required; " I confirm creating this bot." }
+                    button { "Create bot" }
+                }
+            }
+            h2 { "Active bots" }
+            @if bots.is_empty() { p.muted { "No managed bots yet." } }
+            div.admin-actions {
+                @for (id, name, owner) in bots {
+                    section.card {
+                        h3 { (name) }
+                        p.muted { "Bot #" (id) " · Owner: " (owner.as_deref().unwrap_or("None")) }
+                        form.stacked method="post" action="/admin/bots/rotate" {
+                            (fmt::csrf_field(&s))
+                            input type="hidden" name="name" value=(name);
+                            label.admin-confirm { input type="checkbox" name="confirm" value="yes" required; " Replace the token for " (name) "." }
+                            button.secondary { "Rotate token" }
+                        }
+                        form.stacked method="post" action="/admin/bots/remove" {
+                            (fmt::csrf_field(&s))
+                            input type="hidden" name="name" value=(name);
+                            label { span { "Type the bot's username to confirm" } input name="typed" required autocomplete="off"; }
+                            label.admin-confirm { input type="checkbox" name="confirm" value="yes" required; " Retire this bot and revoke its token." }
+                            button.danger { "Remove bot" }
+                        }
+                    }
+                }
+            }
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+struct BotAction {
+    csrf: String,
+    name: String,
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    confirm: String,
+    #[serde(default)]
+    typed: String,
+}
+
+async fn bot_action(
+    State(app): State<AppState>,
+    Admin(s): Admin,
+    Path(action): Path<String>,
+    Form(f): Form<BotAction>,
+) -> Result<axum::response::Response, SiteError> {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+    s.check_csrf(&f.csrf)?;
+    if f.confirm != "yes" {
+        return Err(SiteError::BadRequest("Confirm this action before submitting.".into()));
+    }
+    let owner = f.owner.trim();
+    let owner = if owner.is_empty() { &s.user.username } else { owner };
+    let mut tx = app.db.begin().await?;
+    let (id, token, audit, detail) = match action.as_str() {
+        "add" => {
+            let (id, token) = bots::create(&mut tx, &f.name, Some(owner)).await.map_err(bot_error)?;
+            (id, Some(token), "bot.add", "Bot created")
+        }
+        "rotate" => {
+            let (id, token) = bots::rotate(&mut tx, &f.name).await.map_err(bot_error)?;
+            (id, Some(token), "bot.rotate", "Token replaced")
+        }
+        "remove" => {
+            if f.typed != f.name {
+                return Err(SiteError::BadRequest("The confirmation username does not match.".into()));
+            }
+            let id = bots::remove(&mut tx, &f.name).await.map_err(bot_error)?;
+            (id, None, "bot.remove", "Bot retired; token revoked")
+        }
+        _ => return Err(SiteError::NotFound),
+    };
+    audit_tx(&mut tx, s.user.id, id, audit, detail).await?;
+    tx.commit().await?;
+    if let Err(e) = bots::BotChat::refresh(&app).await {
+        tracing::warn!("refreshing bot presence: {e}");
+    }
+    if let Some(token) = token {
+        let page = layout(
+            &app,
+            &Viewer(Some(s)),
+            "Bot API token",
+            html! {
+                h1 { "Bot API token" }
+                section.card.admin-detail {
+                    h2 { (f.name.trim()) " · token shown once" }
+                    p { "Copy this token now and store it securely. Anyone with the token can send and read chat as this bot." }
+                    p { code { (token) } }
+                    p { a href="/admin/bots" { "Back to bot management →" } }
+                }
+            },
+        );
+        Ok(([(header::CACHE_CONTROL, "no-store")], page).into_response())
+    } else {
+        Ok(Redirect::to("/admin/bots").into_response())
+    }
+}
+
+fn bot_error(e: bots::Error) -> SiteError {
+    match e {
+        bots::Error::Invalid(message) => SiteError::BadRequest(message.into()),
+        bots::Error::NotFound => SiteError::NotFound,
+        bots::Error::Database(e) => e.into(),
+    }
 }
 
 fn role_name(bits: i64) -> &'static str {
@@ -115,7 +249,7 @@ async fn user(State(app): State<AppState>, Admin(s): Admin, Path(id): Path<i64>,
 }
 
 async fn render_user(app: &AppState, s: session::SessionUser, id: i64, notice: Option<&str>, temporary: Option<&str>) -> PageResult {
-    let u = users::by_id(&app.db, id).await?.filter(|u| u.id > 1).ok_or(SiteError::NotFound)?;
+    let u = users::by_id(&app.db, id).await?.filter(|u| !u.is_bot).ok_or(SiteError::NotFound)?;
     let counts: Vec<(String, i64, i64)> =
         sqlx::query_as("SELECT client,mode,COUNT(*) FROM scores WHERE user_id=? GROUP BY client,mode ORDER BY client,mode")
             .bind(id)
@@ -208,7 +342,7 @@ async fn action(
     if f.confirm != "yes" {
         return Err(SiteError::BadRequest("Confirm this action before submitting.".into()));
     }
-    let target = users::by_id(&app.db, id).await?.filter(|u| u.id > 1).ok_or(SiteError::NotFound)?;
+    let target = users::by_id(&app.db, id).await?.filter(|u| !u.is_bot).ok_or(SiteError::NotFound)?;
     let owner = s.user.privileges & p::OWNER != 0;
     if target.privileges & (p::ADMIN | p::OWNER) != 0 && !owner {
         return Err(SiteError::Forbidden);
@@ -244,6 +378,7 @@ async fn action(
             sqlx::query("UPDATE users SET privileges=(privileges & 3) | ? WHERE id=?").bind(bits).bind(id).execute(&mut *tx).await?;
             audit_tx(&mut tx, s.user.id, id, &action, &f.value).await?;
             tx.commit().await?;
+            app.webhooks.emit(crate::webhooks::Event::AdminAction { actor_id: s.user.id, user_id: id, action, detail: f.value });
             disconnect(&app, id).await;
             return Ok(Redirect::to(&format!("/admin/users/{id}?saved=Role%20updated")).into_response());
         }
@@ -324,6 +459,7 @@ async fn action(
             }
             audit_tx(&mut tx, s.user.id, id, &action, &f.value).await?;
             tx.commit().await?;
+            app.webhooks.emit(crate::webhooks::Event::AdminAction { actor_id: s.user.id, user_id: id, action, detail: f.value });
             for score in replays {
                 match tokio::fs::remove_file(scores::replay_path(&app, score)).await {
                     Ok(()) => {}
@@ -343,10 +479,14 @@ async fn action(
         .bind(s.user.id)
         .bind(id)
         .bind(&action)
-        .bind(detail)
+        .bind(&detail)
         .bind(now())
         .execute(&app.db)
         .await?;
+    if app.webhooks.enabled(crate::webhooks::Kind::AdminAction) {
+        let action = if action == "restriction" { detail.clone() } else { action };
+        app.webhooks.emit(crate::webhooks::Event::AdminAction { actor_id: s.user.id, user_id: id, action, detail });
+    }
     if let Some(password) = temporary {
         let mut response = render_user(&app, s, id, Some("Password reset"), Some(&password)).await?.into_response();
         response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));

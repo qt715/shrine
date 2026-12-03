@@ -32,6 +32,10 @@ pub struct MetadataState {
 /// should appear offline.
 fn encode_presence(app: &AppState, user_id: i32) -> Option<Vec<u8>> {
     let mut w = Writer::new();
+    if app.bots.is_bot(user_id) {
+        w.array(2).nil().int(STATUS_ONLINE);
+        return Some(w.buf);
+    }
     // A lazer client's own report wins over its (stale) stable status.
     let lazer = app
         .lazer
@@ -93,7 +97,8 @@ fn send_presence(conn: &Conn, target: &str, user_id: i32, presence: Option<&[u8]
 
 /// Pushes `user_id`'s current presence to watching lazer clients and friends.
 pub fn broadcast(app: &AppState, user_id: i32) {
-    let presence = if app.online.is_online(user_id) { encode_presence(app, user_id) } else { None };
+    let online = app.online.is_online(user_id) || app.bots.is_bot(user_id);
+    let presence = online.then(|| encode_presence(app, user_id)).flatten();
     for conn in app.lazer.hubs.conns_of(Hub::Metadata) {
         let watching = app.lazer.hubs.metadata.presence.get(&conn.id).is_some_and(|p| p.watching);
         if watching {
@@ -134,6 +139,13 @@ pub async fn handle(app: &AppState, conn: &Arc<Conn>, mut inv: Invocation<'_>) -
                 if let Some(p) = encode_presence(app, session.id()) {
                     send_presence(conn, "UserPresenceUpdated", session.id(), Some(&p));
                 }
+            }
+            let builtin = crate::users::BOT_ID;
+            let bots = app.bots.online();
+            let mut presence = Writer::new();
+            presence.array(2).nil().int(STATUS_ONLINE);
+            for id in std::iter::once(builtin).chain(bots.iter().map(|bot| bot.identity.id)) {
+                send_presence(conn, "UserPresenceUpdated", id, Some(&presence.buf));
             }
         }
         "EndWatchingUserPresence" => {

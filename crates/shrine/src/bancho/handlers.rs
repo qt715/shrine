@@ -104,13 +104,17 @@ pub async fn handle(app: &AppState, session: &Arc<Session>, packet: P) -> Result
                 }
                 if let Some(other) = app.online.any(id) {
                     session.enqueue(&packets::user_stats(&other.stats()));
+                } else if let Some(bot) = app.bots.get(id) {
+                    session.enqueue(&super::bot_presence_packets(id, &bot.identity.username));
                 }
             }
         }
         P::UserPresenceRequest(ids) => {
             for id in ids {
                 if id == BOT_ID {
-                    session.enqueue(&super::bot_presence_packets());
+                    session.enqueue(&super::bot_presence_packets(BOT_ID, "Shrine"));
+                } else if let Some(bot) = app.bots.get(id) {
+                    session.enqueue(&super::bot_presence_packets(id, &bot.identity.username));
                 } else if let Some(other) = app.online.any(id) {
                     session.enqueue(&packets::user_presence(&other.presence()));
                 }
@@ -119,6 +123,9 @@ pub async fn handle(app: &AppState, session: &Arc<Session>, packet: P) -> Result
         P::UserPresenceRequestAll => {
             for other in app.online.users() {
                 session.enqueue(&packets::user_presence(&other.presence()));
+            }
+            for bot in app.bots.online() {
+                session.enqueue(&super::bot_presence_packets(bot.identity.id, &bot.identity.username));
             }
         }
         P::StartSpectating(host_id) => start_spectating(app, session, host_id),

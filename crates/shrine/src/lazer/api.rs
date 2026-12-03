@@ -352,7 +352,7 @@ pub async fn rankings(
     let country = q.country.as_deref().map(str::to_ascii_uppercase);
     let sql = format!(
         "SELECT u.id FROM user_stats s JOIN users u ON u.id = s.user_id
-         WHERE s.mode = ? AND (u.privileges & 1) = 1 AND u.id != 1 AND (s.pp > 0 OR s.ranked_score > 0) AND (? IS NULL OR u.country = ?)
+         WHERE s.mode = ? AND (u.privileges & 1) = 1 AND NOT u.is_bot AND (s.pp > 0 OR s.ranked_score > 0) AND (? IS NULL OR u.country = ?)
          ORDER BY {order} LIMIT 50 OFFSET ?"
     );
     let ids: Vec<(i64,)> = match sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))

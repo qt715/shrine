@@ -19,6 +19,7 @@ pub struct App {
     pub config: Config,
     pub db: SqlitePool,
     pub online: Online,
+    pub bots: crate::bots::BotChat,
     pub matches: Matches,
     pub auth: AuthCache,
     pub beatmaps: Beatmaps,
@@ -31,6 +32,7 @@ pub struct App {
     pub banner_versions: DashMap<i64, u64>,
     /// Short-lived cache of distinct countries with ranked players per `(mode, is_performance)`.
     pub ranking_countries: CountryCache,
+    pub webhooks: crate::webhooks::Webhooks,
 }
 
 impl App {
@@ -59,13 +61,16 @@ impl App {
             online.create_channel(&channel.name, &channel.topic, channel.auto_join, false);
         }
         online.create_channel("#lobby", "Multiplayer lobby discussion", false, false);
-        let beatmaps = Beatmaps::new(db.clone(), http, &config);
+        let webhooks = crate::webhooks::Webhooks::new(&config);
+        let mut beatmaps = Beatmaps::new(db.clone(), http, &config);
+        beatmaps.webhooks = webhooks.clone();
         let avatar_versions = load_versions(&config.data_path("avatars"), AVATAR_FILES);
         let banner_versions = load_versions(&config.data_path("banners"), BANNER_FILES);
         Ok(Arc::new(App {
             config,
             db,
             online,
+            bots: crate::bots::BotChat::default(),
             matches: Matches::default(),
             auth: AuthCache::default(),
             beatmaps,
@@ -73,6 +78,7 @@ impl App {
             avatar_versions,
             banner_versions,
             ranking_countries: DashMap::new(),
+            webhooks,
         }))
     }
 

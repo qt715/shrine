@@ -84,8 +84,8 @@ pub fn compact_user(app: &AppState, id: i64, username: &str, country: &str) -> V
         "username": username,
         "country_code": country,
         "avatar_url": format!("{}/a/{id}?v={version}", crate::web::base_url(&app.config)),
-        "is_online": app.online.is_online(id as i32),
-        "is_bot": id == i64::from(crate::users::BOT_ID),
+        "is_online": app.online.is_online(id as i32) || app.bots.is_bot(id as i32),
+        "is_bot": app.bots.is_bot(id as i32),
         "is_supporter": true,
         "default_group": "default",
     })
@@ -93,6 +93,7 @@ pub fn compact_user(app: &AppState, id: i64, username: &str, country: &str) -> V
 
 pub fn user(app: &AppState, user: &User, stats: &[ModeStats; 4], mode: u8) -> Value {
     let mut v = compact_user(app, user.id, &user.username, &user.country);
+    v["is_bot"] = json!(user.is_bot);
     let rulesets: serde_json::Map<String, Value> = MODES.iter().zip(stats).map(|(m, s)| ((*m).to_owned(), statistics(s))).collect();
     let cover = crate::images::banner_url(app, user.id);
     let extra = json!({
@@ -101,7 +102,7 @@ pub fn user(app: &AppState, user: &User, stats: &[ModeStats; 4], mode: u8) -> Va
         "join_date": iso(user.created_at),
         "last_visit": iso(user.last_seen.max(user.created_at)),
         "pm_friends_only": false,
-        "is_active": true,
+        "is_active": !user.is_bot || v["is_online"] == true,
         "is_restricted": user.privileges & crate::users::privileges::UNRESTRICTED == 0,
         "playmode": MODES[mode as usize],
         "playstyle": [],
@@ -435,7 +436,7 @@ pub fn score_json<'a>(app: &AppState, base_url: &'a str, s: &'a ScoreRow) -> Sco
             country_code: &s.country,
             avatar_url: AvatarUrl { base: base_url, id: s.user_id, version: app.avatar_version(s.user_id) },
             is_online: app.online.is_online(s.user_id as i32),
-            is_bot: s.user_id == i64::from(crate::users::BOT_ID),
+            is_bot: app.bots.is_bot(s.user_id as i32),
             is_supporter: true,
             default_group: "default",
         },

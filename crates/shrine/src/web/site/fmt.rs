@@ -21,13 +21,14 @@ pub fn mode_slug(mode: i64) -> &'static str {
 
 /// CSS class for a star rating's colour, in 0.1★ steps (`sr-0` … `sr-100`); see [`star_css`].
 pub fn star_class(stars: f64) -> String {
-    format!("sr-{}", (stars * 10.0).round().clamp(0.0, 100.0) as u32)
+    format!("sr-{}", star_step(stars))
 }
 
-/// One rule per [`star_class`] setting `--sr` (background) and `--sr-fg` (text on it): the
-/// osu! star rating spectrum, interpolated like osu-web's (sRGB, gamma 2.2). The site's CSP
-/// forbids inline styles, so the colour can't be set per element.
-pub fn star_css() -> String {
+fn star_step(stars: f64) -> u32 {
+    (stars * 10.0).round().clamp(0.0, 100.0) as u32
+}
+
+fn star_rgb(step: u32) -> [u8; 3] {
     const STOPS: [(f64, [u8; 3]); 11] = [
         (0.1, [0x42, 0x90, 0xfb]),
         (1.25, [0x4f, 0xc0, 0xff]),
@@ -41,25 +42,37 @@ pub fn star_css() -> String {
         (7.7, [0x18, 0x15, 0x8e]),
         (9.0, [0x00, 0x00, 0x00]),
     ];
+    let stars = f64::from(step) / 10.0;
+    if stars < 0.1 {
+        return [0xaa, 0xaa, 0xaa];
+    }
+    if stars >= 9.0 {
+        return [0, 0, 0];
+    }
+    let i = STOPS.iter().rposition(|(s, _)| *s <= stars).unwrap_or(0);
+    let ((s0, a), (s1, b)) = (STOPS[i], STOPS[i + 1]);
+    let t = (stars - s0) / (s1 - s0);
+    let mix = |x: u8, y: u8| {
+        let (x, y) = ((f64::from(x) / 255.0).powf(2.2), (f64::from(y) / 255.0).powf(2.2));
+        ((x + (y - x) * t).powf(1.0 / 2.2) * 255.0).round() as u8
+    };
+    [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2])]
+}
+
+pub(super) fn star_color(stars: f64) -> String {
+    let [r, g, b] = star_rgb(star_step(stars));
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// One rule per [`star_class`] setting `--sr` (background) and `--sr-fg` (text on it): the
+/// osu! star rating spectrum, interpolated like osu-web's (sRGB, gamma 2.2). The site's CSP
+/// forbids inline styles, so the colour can't be set per element.
+pub fn star_css() -> String {
     let mut css = String::new();
-    for step in 0..=100u32 {
-        let stars = f64::from(step) / 10.0;
-        let rgb = if stars < 0.1 {
-            [0xaa, 0xaa, 0xaa]
-        } else if stars >= 9.0 {
-            [0, 0, 0]
-        } else {
-            let i = STOPS.iter().rposition(|(s, _)| *s <= stars).unwrap_or(0);
-            let ((s0, a), (s1, b)) = (STOPS[i], STOPS[i + 1]);
-            let t = (stars - s0) / (s1 - s0);
-            let mix = |x: u8, y: u8| {
-                let (x, y) = ((f64::from(x) / 255.0).powf(2.2), (f64::from(y) / 255.0).powf(2.2));
-                ((x + (y - x) * t).powf(1.0 / 2.2) * 255.0).round() as u8
-            };
-            [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2])]
-        };
-        let fg = if stars >= 6.5 { "#f6f05c" } else { "rgb(0 0 0/.75)" };
-        let _ = writeln!(css, ".sr-{step}{{--sr:#{:02x}{:02x}{:02x};--sr-fg:{fg}}}", rgb[0], rgb[1], rgb[2]);
+    for step in 0..=100 {
+        let [r, g, b] = star_rgb(step);
+        let fg = if step >= 65 { "#f6f05c" } else { "rgb(0 0 0/.75)" };
+        let _ = writeln!(css, ".sr-{step}{{--sr:#{r:02x}{g:02x}{b:02x};--sr-fg:{fg}}}");
     }
     css
 }
@@ -234,6 +247,10 @@ pub fn beatmap_url(map: &Beatmap) -> String {
     format!("/beatmapsets/{}?b={}", map.set_id, map.id)
 }
 
+pub(super) fn beatmap_cover(set_id: i64) -> String {
+    format!("https://assets.ppy.sh/beatmaps/{set_id}/covers/cover.jpg")
+}
+
 /// `Artist - Title [Version]`, linked.
 pub fn beatmap_title(map: &Beatmap) -> Markup {
     html! {
@@ -276,12 +293,42 @@ pub fn grade(grade: &str, passed: bool) -> PreEscaped<&'static str> {
     })
 }
 
+pub(super) fn grade_label(grade: &str, passed: bool) -> &'static str {
+    match (passed, grade) {
+        (true, "XH" | "X") => "SS",
+        (true, "SH" | "S") => "S",
+        (true, "A") => "A",
+        (true, "B") => "B",
+        (true, "C") => "C",
+        (true, "D") => "D",
+        _ => "F",
+    }
+}
+
+fn mods_json(score: &ScoreRow) -> Option<Vec<Value>> {
+    score.mods_json.as_deref().and_then(|j| serde_json::from_str(j).ok())
+}
+
+pub(super) fn mods_text(score: &ScoreRow) -> String {
+    let mut text = String::from("+");
+    if let Some(mods) = mods_json(score) {
+        for acronym in mods.iter().filter_map(|m| m["acronym"].as_str()) {
+            text.push_str(acronym);
+        }
+    } else {
+        for m in rosu_mods::GameModsIntermode::from_bits(score.mods as u32).iter() {
+            text.push_str(m.acronym().as_str());
+        }
+    }
+    if text.len() == 1 { "No Mod".into() } else { text }
+}
+
 /// Mod acronyms. lazer scores show their settings (e.g. `DT 1.3x`) on hover.
 pub fn mods(score: &ScoreRow) -> impl Render + '_ {
     struct Mods<'a>(&'a ScoreRow);
     impl Render for Mods<'_> {
         fn render_to(&self, out: &mut String) {
-            if let Some(Value::Array(mods)) = self.0.mods_json.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()) {
+            if let Some(mods) = mods_json(self.0) {
                 let list: Vec<(String, String)> = mods
                     .iter()
                     .filter_map(|m| {

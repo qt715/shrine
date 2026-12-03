@@ -61,6 +61,7 @@ pub async fn register(State(app): State<AppState>, form: FormFields) -> Response
         Ok(id) => {
             crate::throttle::REGISTRATIONS.record(&keys);
             tracing::info!(user = %username, id, "registered");
+            app.webhooks.emit(crate::webhooks::Event::Registration { user_id: id, username });
             "ok".into_response()
         }
         Err(e) => internal(e),

@@ -90,7 +90,8 @@ pub async fn authenticate(app: &AppState, token: &str) -> Option<BearerUser> {
         return Some(BearerUser { id: entry.0, username: entry.1.clone() });
     }
     let row: Option<(i64, String, i64, i64)> = sqlx::query_as(
-        "SELECT u.id, u.username, t.expires_at, u.privileges FROM oauth_tokens t JOIN users u ON u.id = t.user_id WHERE t.access_token = ?",
+        "SELECT u.id, u.username, t.expires_at, u.privileges FROM oauth_tokens t JOIN users u ON u.id = t.user_id
+         WHERE t.access_token = ? AND NOT u.is_bot",
     )
     .bind(token)
     .fetch_optional(&app.db)
