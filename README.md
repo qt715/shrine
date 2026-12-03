@@ -80,6 +80,9 @@ sudo setcap cap_net_bind_service=+ep target/release/shrine
 - **stable on Windows:** `certutil -user -addstore Root data\certs\ca.crt`
 - **stable under Wine:** `shrine ca-reg shrine-ca.reg`, then `WINEPREFIX=… wine regedit shrine-ca.reg`. This trusts the CA inside that prefix only; the host's system store stays untouched. (osu-winello: `osu-wine --wine regedit shrine-ca.reg`.)
 - **lazer on Linux:** the launcher handles it with no system change (below).
+- **Browsers on Linux** (Chrome, Chromium, Brave, Helium, Vivaldi): `certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n "Shrine local CA" -i data/certs/ca.crt`, then restart the browser. Firefox: Settings → Privacy & Security → Certificates → Import.
+
+The CA is name-constrained to your Shrine domain, so even a leaked CA key can't impersonate any other site.
 
 ### osu!stable
 
