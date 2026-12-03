@@ -36,6 +36,24 @@ GCP e2-micro: 2 vCPUs that share 0.25 of a core sustained (bursting higher), 1 G
 
 Peak RSS over the whole run: 214 MiB.
 
+## On a real e2-micro (2026-12-03, v0.1.0, us-east1-b, Debian 12)
+
+The same synthetic dataset on a GCP e2-micro, behind Caddy with Let's Encrypt, driven over the internet from ~35 ms away with 16 concurrent clients for 20 s per endpoint. CPU is Shrine's own user+system time per request; the e2-micro's shared cores are roughly 5–10× slower per request than the desktop numbers above, and long runs exhaust its burst credits.
+
+| Endpoint | req/s | p50 | p99 | Shrine CPU/req | Caddy CPU/req |
+|---|---|---|---|---|---|
+| bancho-poll | 392 | 38 ms | 52 ms | 0.1 ms | 0.4 ms |
+| stable-getscores | 287 | 50 ms | 74 ms | 2.2 ms | 0.5 ms |
+| lazer-leaderboard | 88 | 104 ms | 523 ms | 11 ms | 2.0 ms |
+| lazer-me | 104 | 195 ms | 267 ms | 9.6 ms | 2.3 ms |
+| web-home | 271 | 55 ms | 73 ms | 0.2 ms | 0.5 ms |
+| web-rankings | 145 | 60 ms | 263 ms | 5.0 ms | 1.3 ms |
+| web-profile | 31 | 508 ms | 1.3 s | 49 ms | 4.3 ms |
+| web-beatmap | 52 | 255 ms | 1.2 s | 26 ms | 4.0 ms |
+| failed-logins (throttled after 40) | 393 | 38 ms | 46 ms | 0.2 ms | 0.4 ms |
+
+Shrine's peak RSS was 83 MiB (40 MiB afterwards); the VM had ~560 MiB available throughout.
+
 ## Rules for optimisation work
 
 - Responses stay byte-compatible: the clients are stock osu!stable and osu!lazer.
