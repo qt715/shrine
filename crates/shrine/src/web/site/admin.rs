@@ -394,6 +394,7 @@ async fn action(
                 .bind(id)
                 .execute(&app.db)
                 .await?;
+            app.boards.clear();
             session::end_others(&app, id, None).await?;
             account::revoke_oauth(&app, id).await?;
             disconnect(&app, id).await;
@@ -459,6 +460,7 @@ async fn action(
             }
             audit_tx(&mut tx, s.user.id, id, &action, &f.value).await?;
             tx.commit().await?;
+            app.boards.clear();
             app.webhooks.emit(crate::webhooks::Event::AdminAction { actor_id: s.user.id, user_id: id, action, detail: f.value });
             for score in replays {
                 match tokio::fs::remove_file(scores::replay_path(&app, score)).await {

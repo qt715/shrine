@@ -246,13 +246,13 @@ async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>
         return Err(SiteError::BadRequest("Unknown score client.".into()));
     }
     let rows = if selected.has_leaderboard() {
-        scores::leaderboard_conn(&mut conn, &selected.md5, mode as u8, client, &scores::Scope::Global, 50).await?
+        scores::leaderboard_conn(&app, &mut conn, &selected.md5, mode as u8, client, &scores::Scope::Global, 50).await?
     } else {
         Vec::new()
     };
     let personal = if selected.has_leaderboard() {
         if let Some(session) = &viewer.0 {
-            scores::personal_best_conn(&mut conn, &selected.md5, mode as u8, client, session.user.id, None).await?
+            scores::personal_best_conn(&app, &mut conn, &selected.md5, mode as u8, client, session.user.id, None).await?
         } else {
             None
         }

@@ -75,11 +75,11 @@ pub async fn leaderboard(
             Ok(c) => c,
             Err(e) => return internal(e.into()),
         };
-        let rows = match scores::leaderboard_conn(&mut conn, &map.md5, mode, LAZER, &scope, limit).await {
+        let rows = match scores::leaderboard_conn(&app, &mut conn, &map.md5, mode, LAZER, &scope, limit).await {
             Ok(r) => r,
             Err(e) => return internal(e),
         };
-        let pb = scores::personal_best_conn(&mut conn, &map.md5, mode, LAZER, me.id, pb_mods).await.ok().flatten();
+        let pb = scores::personal_best_conn(&app, &mut conn, &map.md5, mode, LAZER, me.id, pb_mods).await.ok().flatten();
         (rows, pb)
     };
     let base = crate::web::base_url(&app.config);

@@ -2,6 +2,7 @@
 
 mod bancho;
 mod beatmaps;
+mod boards;
 mod bots;
 mod certs;
 mod chat;

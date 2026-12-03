@@ -22,6 +22,8 @@ pub struct App {
     pub bots: crate::bots::BotChat,
     pub matches: Matches,
     pub auth: AuthCache,
+    /// In-memory leaderboards; see `boards`.
+    pub boards: crate::boards::Boards,
     pub beatmaps: Beatmaps,
     pub lazer: crate::lazer::LazerState,
     /// Custom avatar version (newest file mtime, unix milliseconds) per user id, loaded from
@@ -79,6 +81,7 @@ impl App {
             banner_versions,
             ranking_countries: DashMap::new(),
             webhooks,
+            boards: Default::default(),
         }))
     }
 

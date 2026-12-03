@@ -412,6 +412,7 @@ pub(super) async fn rename(app: &AppState, id: i64, name: &str) -> Result<(), Si
         .bind(id)
         .execute(&app.db)
         .await?;
+    app.boards.clear();
     app.lazer.tokens.retain(|_, v| i64::from(v.0) != id);
     Ok(())
 }
@@ -484,6 +485,9 @@ async fn update_inner(app: &AppState, s: &SessionUser, section: &str, f: Update)
                 .bind(s.user.id)
                 .execute(&app.db)
                 .await?;
+            if country != s.user.country {
+                app.boards.clear();
+            }
         }
         "sessions" => session::end_others(app, s.user.id, Some(s)).await?,
         "avatar-remove" => images::delete(app, s.user.id, images::Kind::Avatar).await.map_err(|e| SiteError::Internal(e.into()))?,

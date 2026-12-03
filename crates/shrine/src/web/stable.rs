@@ -126,7 +126,7 @@ async fn getscores(State(app): State<AppState>, Query(q): Params) -> Response {
         4 => Scope::Country(user.country.clone()),
         _ => Scope::Global,
     };
-    let (rows, pb) = match scores::stable_getscores(&app.db, &map.md5, mode, &scope, user.id, 50).await {
+    let (rows, pb) = match scores::stable_getscores(&app, &map.md5, mode, &scope, user.id, 50).await {
         Ok(res) => res,
         Err(e) => {
             tracing::error!("leaderboard query failed: {e:#}");

@@ -44,6 +44,7 @@ fn app() -> AppState {
         banner_versions: Default::default(),
         ranking_countries: Default::default(),
         webhooks: Default::default(),
+        boards: Default::default(),
     })
 }
 #[test]

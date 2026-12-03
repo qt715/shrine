@@ -205,10 +205,42 @@ fn scope_sql(scope: &Scope, alias: &str) -> (&'static str, Option<String>) {
 #[cfg(test)]
 pub async fn leaderboard(db: &SqlitePool, md5: &str, mode: u8, client: &str, scope: &Scope, limit: i64) -> Result<Vec<ScoreRow>> {
     let mut conn = db.acquire().await?;
-    leaderboard_conn(&mut conn, md5, mode, client, scope, limit).await
+    leaderboard_sql(&mut conn, md5, mode, client, scope, limit).await
 }
 
+/// [`leaderboard_sql`], answered from the in-memory board where it covers the scope.
 pub async fn leaderboard_conn(
+    app: &AppState,
+    conn: &mut sqlx::SqliteConnection,
+    md5: &str,
+    mode: u8,
+    client: &str,
+    scope: &Scope,
+    limit: i64,
+) -> Result<Vec<ScoreRow>> {
+    if let Some(board) = app.boards.get(conn, md5, mode, client).await?
+        && let Some(top) = board.top(scope, limit.max(0) as usize)
+    {
+        let ids: Vec<i64> = top.into_iter().map(|i| board.row(i).id).collect();
+        return rows_by_id(conn, &ids).await;
+    }
+    leaderboard_sql(conn, md5, mode, client, scope, limit).await
+}
+
+/// Full rows for `ids`, in that order.
+async fn rows_by_id(conn: &mut sqlx::SqliteConnection, ids: &[i64]) -> Result<Vec<ScoreRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows: Vec<ScoreRow> = sqlx::query_as(AssertSqlSafe(format!("{SELECT} WHERE s.id IN (SELECT value FROM json_each(?))")))
+        .bind(serde_json::to_string(ids)?)
+        .fetch_all(&mut *conn)
+        .await?;
+    rows.sort_by_key(|row| ids.iter().position(|&id| id == row.id));
+    Ok(rows)
+}
+
+pub async fn leaderboard_sql(
     conn: &mut sqlx::SqliteConnection,
     md5: &str,
     mode: u8,
@@ -253,16 +285,24 @@ pub async fn leaderboard_conn(
     Ok(q.bind(limit).fetch_all(&mut *conn).await?)
 }
 
-/// Stable leaderboard + personal best on a single acquired connection using [`StableScoreRow`].
+/// Stable leaderboard + personal best using [`StableScoreRow`]: from the in-memory board for the
+/// global and country tabs, from SQLite for mods and friends.
 pub async fn stable_getscores(
-    db: &SqlitePool,
+    app: &AppState,
     md5: &str,
     mode: u8,
     scope: &Scope,
     user_id: i64,
     limit: i64,
 ) -> Result<(Vec<StableScoreRow>, Option<(StableScoreRow, i64)>)> {
-    let mut conn = db.acquire().await?;
+    let mut conn = app.db.acquire().await?;
+    if let Some(board) = app.boards.get(&mut conn, md5, mode, STABLE).await?
+        && let Some(top) = board.top(scope, limit.max(0) as usize)
+    {
+        let rows = top.into_iter().map(|i| board.row(i).clone()).collect();
+        let pb = board.personal_best(user_id).map(|(i, rank)| (board.row(i).clone(), rank));
+        return Ok((rows, pb));
+    }
     let rows = if matches!(scope, Scope::Mods(_)) {
         let (filter, arg) = scope_sql(scope, "s");
         let sql = format!(
@@ -372,10 +412,29 @@ pub async fn personal_best(
     mods: Option<u32>,
 ) -> Result<Option<(ScoreRow, i64)>> {
     let mut conn = db.acquire().await?;
-    personal_best_conn(&mut conn, md5, mode, client, user_id, mods).await
+    personal_best_sql(&mut conn, md5, mode, client, user_id, mods).await
 }
 
+/// [`personal_best_sql`], ranked from the in-memory board when no mods filter applies.
 pub async fn personal_best_conn(
+    app: &AppState,
+    conn: &mut sqlx::SqliteConnection,
+    md5: &str,
+    mode: u8,
+    client: &str,
+    user_id: i64,
+    mods: Option<u32>,
+) -> Result<Option<(ScoreRow, i64)>> {
+    if mods.is_none()
+        && let Some(board) = app.boards.get(conn, md5, mode, client).await?
+    {
+        let Some((i, rank)) = board.personal_best(user_id) else { return Ok(None) };
+        return Ok(rows_by_id(conn, &[board.row(i).id]).await?.pop().map(|row| (row, rank)));
+    }
+    personal_best_sql(conn, md5, mode, client, user_id, mods).await
+}
+
+pub async fn personal_best_sql(
     conn: &mut sqlx::SqliteConnection,
     md5: &str,
     mode: u8,
@@ -564,6 +623,9 @@ pub async fn apply_custom_rate_rule(app: &AppState) -> Result<u64> {
         sqlx::query("UPDATE scores SET unranked = ?, pp = ? WHERE id = ?").bind(unranked).bind(pp).bind(row.id).execute(&app.db).await?;
         changed += 1;
     }
+    if changed > 0 {
+        app.boards.clear();
+    }
     Ok(changed)
 }
 
@@ -666,6 +728,7 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
         }
     };
     tx.commit().await?;
+    app.boards.invalidate(&map.md5, mode, new.client);
     app.beatmaps.record_play_in_cache(map.id, new.passed);
     if let Some((score, first_place, position)) = events {
         use crate::webhooks::Event;
