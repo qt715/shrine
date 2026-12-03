@@ -81,7 +81,7 @@ pub async fn open_db(config: &Config) -> Result<SqlitePool> {
         .foreign_keys(true)
         .busy_timeout(std::time::Duration::from_secs(10))
         .log_slow_statements(log::LevelFilter::Warn, std::time::Duration::from_millis(250));
-    let db = SqlitePoolOptions::new().max_connections(8).connect_with(options).await?;
+    let db = SqlitePoolOptions::new().max_connections(4).connect_with(options).await?;
     sqlx::migrate!("./migrations").run(&db).await.context("running database migrations")?;
     // Refreshes the planner's statistics where they went stale; cheap when nothing changed.
     sqlx::query("PRAGMA optimize=0x10002").execute(&db).await?;
