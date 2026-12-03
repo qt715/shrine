@@ -4,4 +4,6 @@
 #   fifth of the CPU on query-heavy pages. Shrine never reads them.
 # - no ENABLE_MEMORY_MANAGEMENT: it makes every connection share one page cache guarded by a
 #   mutex taken on each page fetch; Shrine never asks SQLite to release memory.
-LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_MEMORY_MANAGEMENT"
+# - OMIT_AUTOINIT: drops a memory fence from every public SQLite call; main.rs initialises
+#   SQLite from a constructor instead.
+LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_MEMORY_MANAGEMENT SQLITE_OMIT_AUTOINIT"

@@ -90,12 +90,18 @@ impl Boards {
 pub struct Board {
     loaded: Instant,
     score: Box<[i64]>,
-    user: Box<[i64]>,
-    country: Box<[[u8; 2]]>,
-    visible: Box<[bool]>,
+    /// Who may see entry `i` and where it's from, in two bytes: the country code's ASCII bytes
+    /// (never zero), or 0 for a restricted player. One array answers both the global tab
+    /// (`!= 0`) and a country tab (`== code`), 32 entries per cache line.
+    key: Box<[u16]>,
+    user: Box<[u32]>,
     /// `visible_before[i]`: visible entries ahead of entry `i`, for ranks without a scan.
     visible_before: Box<[u32]>,
-    rows: Box<[StableScoreRow]>,
+    id: Box<[i64]>,
+    /// Stable's leaderboard line for every entry, rendered at load:
+    /// `text[start..rank_at]` + rank + `text[rank_at..end]`.
+    text: Box<str>,
+    spans: Box<[[u32; 3]]>,
 }
 
 struct Loaded {
@@ -108,6 +114,31 @@ impl<'r> FromRow<'r, SqliteRow> for Loaded {
     fn from_row(row: &'r SqliteRow) -> std::result::Result<Self, sqlx::Error> {
         Ok(Self { row: StableScoreRow::from_row(row)?, country: row.try_get(15)?, visible: row.try_get(16)? })
     }
+}
+
+fn country_key(code: &str) -> u16 {
+    let code = code.as_bytes();
+    u16::from_le_bytes([code.first().copied().unwrap_or(b'X'), code.get(1).copied().unwrap_or(b'X')])
+}
+
+/// Bit `j` of the result is `hit(lanes[j])`. Fixed-width lanes with no early exit, so the
+/// compiler emits one vector compare and a move-mask instead of 16 branches.
+#[inline(always)]
+fn mask16(lanes: &[u16; 16], hit: impl Fn(u16) -> bool) -> u32 {
+    let mut mask = 0;
+    for (j, &lane) in lanes.iter().enumerate() {
+        mask |= u32::from(hit(lane)) << j;
+    }
+    mask
+}
+
+#[inline(always)]
+fn mask8(lanes: &[u32; 8], hit: impl Fn(u32) -> bool) -> u32 {
+    let mut mask = 0;
+    for (j, &lane) in lanes.iter().enumerate() {
+        mask |= u32::from(hit(lane)) << j;
+    }
+    mask
 }
 
 impl Board {
@@ -129,60 +160,99 @@ impl Board {
 
     fn from_rows(rows: Vec<Loaded>) -> Self {
         let n = rows.len();
-        let (mut score, mut user, mut country, mut visible, mut visible_before, mut out) = (
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-        );
+        let mut score = Vec::with_capacity(n);
+        let mut key = Vec::with_capacity(n);
+        let mut user = Vec::with_capacity(n);
+        let mut visible_before = Vec::with_capacity(n);
+        let mut id = Vec::with_capacity(n);
+        let mut text = String::with_capacity(n * 72);
+        let mut spans = Vec::with_capacity(n);
         let mut seen = 0u32;
         for loaded in rows {
-            score.push(loaded.row.score);
-            user.push(loaded.row.user_id);
-            let code = loaded.country.as_bytes();
-            country.push([code.first().copied().unwrap_or(b'X'), code.get(1).copied().unwrap_or(b'X')]);
-            visible.push(loaded.visible);
+            let row = &loaded.row;
+            score.push(row.score);
+            key.push(if loaded.visible { country_key(&loaded.country) } else { 0 });
+            // Ids beyond u32 can't occur (SQLite rowids handed out one by one); one that did
+            // would only never match a personal-best lookup.
+            user.push(u32::try_from(row.user_id).unwrap_or(u32::MAX));
             visible_before.push(seen);
             seen += u32::from(loaded.visible);
-            out.push(loaded.row);
+            id.push(row.id);
+            let start = text.len() as u32;
+            crate::scores::write_stable_line_head(&mut text, row);
+            let rank_at = text.len() as u32;
+            crate::scores::write_stable_line_tail(&mut text, row);
+            spans.push([start, rank_at, text.len() as u32]);
         }
         Self {
             loaded: Instant::now(),
             score: score.into(),
+            key: key.into(),
             user: user.into(),
-            country: country.into(),
-            visible: visible.into(),
             visible_before: visible_before.into(),
-            rows: out.into(),
+            id: id.into(),
+            text: text.into(),
+            spans: spans.into(),
         }
     }
 
     /// Positions of the first `limit` entries others may see in `scope` (global or country).
     /// `None` for scopes boards don't serve (mods, friends).
     pub fn top(&self, scope: &Scope, limit: usize) -> Option<Vec<usize>> {
-        let country = match scope {
+        let want = match scope {
             Scope::Global => None,
-            Scope::Country(code) => {
-                let code = code.as_bytes();
-                Some([code.first().copied().unwrap_or(b'X'), code.get(1).copied().unwrap_or(b'X')])
-            }
+            Scope::Country(code) => Some(country_key(code)),
             Scope::Mods(_) | Scope::Friends(_) => return None,
         };
-        Some((0..self.score.len()).filter(|&i| self.visible[i] && country.is_none_or(|c| self.country[i] == c)).take(limit).collect())
+        let hit = |k: u16| match want {
+            None => k != 0,
+            Some(w) => k == w,
+        };
+        let mut out = Vec::with_capacity(limit.min(self.key.len()));
+        let (chunks, rest) = self.key.as_chunks::<16>();
+        for (c, lanes) in chunks.iter().enumerate() {
+            let mut mask = mask16(lanes, hit);
+            while mask != 0 {
+                if out.len() == limit {
+                    return Some(out);
+                }
+                out.push(c * 16 + mask.trailing_zeros() as usize);
+                mask &= mask - 1;
+            }
+        }
+        let base = chunks.len() * 16;
+        out.extend(rest.iter().enumerate().filter(|&(_, &k)| hit(k)).map(|(j, _)| base + j));
+        out.truncate(limit);
+        Some(out)
     }
 
     /// The player's entry and its global rank: one more than the visible players with a
     /// strictly higher score (ties share a rank).
     pub fn personal_best(&self, user_id: i64) -> Option<(usize, i64)> {
-        let i = self.user.iter().position(|&u| u == user_id)?;
+        let target = u32::try_from(user_id).ok()?;
+        let (chunks, rest) = self.user.as_chunks::<8>();
+        let i = chunks
+            .iter()
+            .enumerate()
+            .find_map(|(c, lanes)| {
+                let mask = mask8(lanes, |u| u == target);
+                (mask != 0).then(|| c * 8 + mask.trailing_zeros() as usize)
+            })
+            .or_else(|| rest.iter().position(|&u| u == target).map(|j| chunks.len() * 8 + j))?;
         let above = self.score.partition_point(|&s| s > self.score[i]);
         Some((i, i64::from(self.visible_before[above]) + 1))
     }
 
-    pub fn row(&self, i: usize) -> &StableScoreRow {
-        &self.rows[i]
+    pub fn id(&self, i: usize) -> i64 {
+        self.id[i]
+    }
+
+    /// Appends entry `i`'s stable leaderboard line with `rank`.
+    pub fn write_stable_line(&self, out: &mut String, i: usize, rank: i64) {
+        let [start, rank_at, end] = self.spans[i].map(|x| x as usize);
+        out.push_str(&self.text[start..rank_at]);
+        out.push_str(itoa::Buffer::new().format(rank));
+        out.push_str(&self.text[rank_at..end]);
     }
 }
 
@@ -235,14 +305,31 @@ mod tests {
                     for scope in [Scope::Global, Scope::Country("DE".into()), Scope::Country("JP".into())] {
                         for limit in [5, 50] {
                             let sql = scores::leaderboard_sql(&mut conn, md5, 0, client, &scope, limit).await.unwrap();
-                            let ids: Vec<i64> = board.top(&scope, limit as usize).unwrap().into_iter().map(|i| board.row(i).id).collect();
+                            let ids: Vec<i64> = board.top(&scope, limit as usize).unwrap().into_iter().map(|i| board.id(i)).collect();
                             assert_eq!(ids, sql.iter().map(|s| s.id).collect::<Vec<_>>(), "{md5} {client} {scope:?} {limit}");
                         }
                     }
                     for user in 2..60 {
                         let sql = scores::personal_best_sql(&mut conn, md5, 0, client, user, None).await.unwrap();
-                        let mem = board.personal_best(user).map(|(i, rank)| (board.row(i).id, rank));
+                        let mem = board.personal_best(user).map(|(i, rank)| (board.id(i), rank));
                         assert_eq!(mem, sql.map(|(s, rank)| (s.id, rank)), "{md5} {client} user {user}");
+                    }
+                    if client == "stable" {
+                        // The pre-rendered lines must be byte for byte what the SQL rows render to.
+                        for (scope, user) in [(Scope::Global, 5), (Scope::Country("US".into()), 7), (Scope::Global, 999)] {
+                            let (count, body) = scores::stable_getscores(&app, md5, 0, &scope, user, 50).await.unwrap();
+                            let (rows, pb) = scores::stable_getscores_sql(&mut conn, md5, 0, &scope, user, 50).await.unwrap();
+                            let mut expected = String::new();
+                            if let Some((row, rank)) = &pb {
+                                scores::write_stable_line(&mut expected, row, *rank);
+                            }
+                            expected.push('\n');
+                            for (rank, row) in rows.iter().enumerate() {
+                                scores::write_stable_line(&mut expected, row, rank as i64 + 1);
+                                expected.push('\n');
+                            }
+                            assert_eq!((count, body), (rows.len(), expected), "{md5} {scope:?} user {user}");
+                        }
                     }
                 }
             }

@@ -221,7 +221,7 @@ pub async fn leaderboard_conn(
     if let Some(board) = app.boards.get(conn, md5, mode, client).await?
         && let Some(top) = board.top(scope, limit.max(0) as usize)
     {
-        let ids: Vec<i64> = top.into_iter().map(|i| board.row(i).id).collect();
+        let ids: Vec<i64> = top.into_iter().map(|i| board.id(i)).collect();
         return rows_by_id(conn, &ids).await;
     }
     leaderboard_sql(conn, md5, mode, client, scope, limit).await
@@ -285,24 +285,74 @@ pub async fn leaderboard_sql(
     Ok(q.bind(limit).fetch_all(&mut *conn).await?)
 }
 
-/// Stable leaderboard + personal best using [`StableScoreRow`]: from the in-memory board for the
-/// global and country tabs, from SQLite for mods and friends.
-pub async fn stable_getscores(
-    app: &AppState,
+/// The rows of stable's `getscores` answer after its header: the personal-best line (empty
+/// when there is none), a newline, then one line per leaderboard entry. Returns the number of
+/// entries and the text. From the in-memory board for the global and country tabs, from SQLite
+/// for mods and friends.
+pub async fn stable_getscores(app: &AppState, md5: &str, mode: u8, scope: &Scope, user_id: i64, limit: i64) -> Result<(usize, String)> {
+    let mut conn = app.db.acquire().await?;
+    if let Some(board) = app.boards.get(&mut conn, md5, mode, STABLE).await?
+        && let Some(top) = board.top(scope, limit.max(0) as usize)
+    {
+        let mut out = String::with_capacity((top.len() + 1) * 80);
+        if let Some((i, rank)) = board.personal_best(user_id) {
+            board.write_stable_line(&mut out, i, rank);
+        }
+        out.push('\n');
+        for (rank, &i) in top.iter().enumerate() {
+            board.write_stable_line(&mut out, i, rank as i64 + 1);
+            out.push('\n');
+        }
+        return Ok((top.len(), out));
+    }
+    let (rows, pb) = stable_getscores_sql(&mut conn, md5, mode, scope, user_id, limit).await?;
+    let mut out = String::with_capacity((rows.len() + 1) * 80);
+    if let Some((row, rank)) = &pb {
+        write_stable_line(&mut out, row, *rank);
+    }
+    out.push('\n');
+    for (rank, row) in rows.iter().enumerate() {
+        write_stable_line(&mut out, row, rank as i64 + 1);
+        out.push('\n');
+    }
+    Ok((rows.len(), out))
+}
+
+/// `id|name|score|combo|50|100|300|miss|katu|geki|perfect|mods|user|rank|time|replay`, the part
+/// before the rank. Integers go through itoa: `fmt` machinery was a quarter of the request.
+pub fn write_stable_line_head(out: &mut String, s: &StableScoreRow) {
+    let mut num = itoa::Buffer::new();
+    out.push_str(num.format(s.id));
+    out.push('|');
+    out.push_str(&s.username);
+    for n in [s.score, s.max_combo, s.n50, s.n100, s.n300, s.nmiss, s.nkatu, s.ngeki, i64::from(s.perfect), s.mods, s.user_id] {
+        out.push('|');
+        out.push_str(num.format(n));
+    }
+    out.push('|');
+}
+
+/// The part of a stable leaderboard line after the rank.
+pub fn write_stable_line_tail(out: &mut String, s: &StableScoreRow) {
+    out.push('|');
+    out.push_str(itoa::Buffer::new().format(s.created_at));
+    out.push_str(if s.has_replay { "|1" } else { "|0" });
+}
+
+pub fn write_stable_line(out: &mut String, s: &StableScoreRow, rank: i64) {
+    write_stable_line_head(out, s);
+    out.push_str(itoa::Buffer::new().format(rank));
+    write_stable_line_tail(out, s);
+}
+
+pub(crate) async fn stable_getscores_sql(
+    conn: &mut sqlx::SqliteConnection,
     md5: &str,
     mode: u8,
     scope: &Scope,
     user_id: i64,
     limit: i64,
 ) -> Result<(Vec<StableScoreRow>, Option<(StableScoreRow, i64)>)> {
-    let mut conn = app.db.acquire().await?;
-    if let Some(board) = app.boards.get(&mut conn, md5, mode, STABLE).await?
-        && let Some(top) = board.top(scope, limit.max(0) as usize)
-    {
-        let rows = top.into_iter().map(|i| board.row(i).clone()).collect();
-        let pb = board.personal_best(user_id).map(|(i, rank)| (board.row(i).clone(), rank));
-        return Ok((rows, pb));
-    }
     let rows = if matches!(scope, Scope::Mods(_)) {
         let (filter, arg) = scope_sql(scope, "s");
         let sql = format!(
@@ -429,7 +479,7 @@ pub async fn personal_best_conn(
         && let Some(board) = app.boards.get(conn, md5, mode, client).await?
     {
         let Some((i, rank)) = board.personal_best(user_id) else { return Ok(None) };
-        return Ok(rows_by_id(conn, &[board.row(i).id]).await?.pop().map(|row| (row, rank)));
+        return Ok(rows_by_id(conn, &[board.id(i)]).await?.pop().map(|row| (row, rank)));
     }
     personal_best_sql(conn, md5, mode, client, user_id, mods).await
 }

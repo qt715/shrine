@@ -30,6 +30,24 @@ mod webhooks;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// SQLite is built with SQLITE_OMIT_AUTOINIT (.cargo/config.toml): otherwise every public
+/// allocation call (sqlx copies each column value with one) runs `sqlite3_initialize`, whose
+/// already-initialised check is a full memory fence, 6-10% of the CPU on query-heavy pages.
+/// Without auto-init SQLite must be initialised once before any other call, so this runs as a
+/// constructor, before `main` and before any test, in every binary of this crate.
+#[used]
+#[cfg_attr(any(target_os = "linux", target_os = "android", target_os = "freebsd"), unsafe(link_section = ".init_array"))]
+#[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(windows, unsafe(link_section = ".CRT$XCU"))]
+static INIT_SQLITE: extern "C" fn() = {
+    extern "C" fn init() {
+        // SAFETY: called once, before any thread or other SQLite call exists.
+        let rc = unsafe { libsqlite3_sys::sqlite3_initialize() };
+        assert_eq!(rc, libsqlite3_sys::SQLITE_OK, "sqlite3_initialize failed");
+    }
+    init
+};
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};

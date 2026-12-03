@@ -69,29 +69,6 @@ fn text(s: String) -> Response {
     ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], s).into_response()
 }
 
-fn write_score_line(out: &mut String, s: &scores::StableScoreRow, rank: i64) {
-    let _ = write!(
-        out,
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-        s.id,
-        s.username,
-        s.score,
-        s.max_combo,
-        s.n50,
-        s.n100,
-        s.n300,
-        s.nmiss,
-        s.nkatu,
-        s.ngeki,
-        u8::from(s.perfect),
-        s.mods,
-        s.user_id,
-        rank,
-        s.created_at,
-        u8::from(s.has_replay)
-    );
-}
-
 async fn getscores(State(app): State<AppState>, Query(q): Params) -> Response {
     let Some(user) = auth(&app, param(&q, "us"), param(&q, "ha")).await else {
         return (StatusCode::UNAUTHORIZED, "error: pass").into_response();
@@ -126,7 +103,7 @@ async fn getscores(State(app): State<AppState>, Query(q): Params) -> Response {
         4 => Scope::Country(user.country.clone()),
         _ => Scope::Global,
     };
-    let (rows, pb) = match scores::stable_getscores(&app, &map.md5, mode, &scope, user.id, 50).await {
+    let (count, body) = match scores::stable_getscores(&app, &map.md5, mode, &scope, user.id, 50).await {
         Ok(res) => res,
         Err(e) => {
             tracing::error!("leaderboard query failed: {e:#}");
@@ -134,26 +111,19 @@ async fn getscores(State(app): State<AppState>, Query(q): Params) -> Response {
         }
     };
 
-    let mut out = String::with_capacity(256 + rows.len() * 80);
+    let mut out = String::with_capacity(256 + body.len());
     let _ = write!(
         out,
         "{}|false|{}|{}|{}|0|\n0\n{} - {} [{}]\n10.0\n",
         map.stable_status(),
         map.id,
         map.set_id,
-        rows.len(),
+        count,
         map.artist,
         map.title,
         map.version
     );
-    if let Some((score, rank)) = &pb {
-        write_score_line(&mut out, score, *rank);
-    }
-    out.push('\n');
-    for (i, row) in rows.iter().enumerate() {
-        write_score_line(&mut out, row, i as i64 + 1);
-        out.push('\n');
-    }
+    out.push_str(&body);
     text(out)
 }
 

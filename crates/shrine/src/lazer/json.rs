@@ -19,7 +19,45 @@ pub fn mode_from_name(name: &str) -> Option<u8> {
 }
 
 pub fn iso(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0).unwrap_or_default().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    // Always ASCII.
+    String::from_utf8_lossy(&iso_bytes(ts)).into_owned()
+}
+
+/// Two ASCII digits for every value 0..100, so a date is written two digits per lookup.
+const DIGIT_PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849\
+                                  5051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+/// `YYYY-MM-DDTHH:MM:SSZ` for a unix time, as chrono's `%Y-%m-%dT%H:%M:%SZ` writes it, without
+/// the format-string interpreter (3-4% of a lazer leaderboard). Shrine's timestamps are all in
+/// years 0-9999; anything outside comes out as the epoch rather than a wider year field.
+pub fn iso_bytes(ts: i64) -> [u8; 20] {
+    // Howard Hinnant's days-to-civil: proleptic Gregorian, valid for every i64 day count here.
+    let civil = |ts: i64| {
+        let (days, secs) = (ts.div_euclid(86_400), ts.rem_euclid(86_400));
+        let z = days + 719_468;
+        let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        (year, month, day, secs / 3600, secs / 60 % 60, secs % 60)
+    };
+    let (year, month, day, hour, minute, second) = if (-62_167_219_200..253_402_300_800).contains(&ts) { civil(ts) } else { civil(0) };
+    let pair = |n: i64| {
+        let i = n as usize * 2;
+        [DIGIT_PAIRS[i], DIGIT_PAIRS[i + 1]]
+    };
+    let mut out = *b"0000-00-00T00:00:00Z";
+    out[0..2].copy_from_slice(&pair(year / 100));
+    out[2..4].copy_from_slice(&pair(year % 100));
+    out[5..7].copy_from_slice(&pair(month));
+    out[8..10].copy_from_slice(&pair(day));
+    out[11..13].copy_from_slice(&pair(hour));
+    out[14..16].copy_from_slice(&pair(minute));
+    out[17..19].copy_from_slice(&pair(second));
+    out
 }
 
 fn score_for_level(level: u32) -> f64 {
@@ -261,8 +299,9 @@ struct IsoTime(i64);
 
 impl Serialize for IsoTime {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let dt = chrono::DateTime::from_timestamp(self.0, 0).unwrap_or_default();
-        serializer.collect_str(&dt.format("%Y-%m-%dT%H:%M:%SZ"))
+        let bytes = iso_bytes(self.0);
+        // `iso_bytes` writes only ASCII digits and separators.
+        serializer.serialize_str(std::str::from_utf8(&bytes).unwrap_or("1970-01-01T00:00:00Z"))
     }
 }
 
@@ -461,5 +500,25 @@ pub fn score_json<'a>(app: &AppState, base_url: &'a str, s: &'a ScoreRow) -> Sco
         started_at: s.started_at.map(IsoTime),
         legacy_total_score: (!is_lazer).then_some(s.score),
         legacy_score_id: (!is_lazer).then_some(s.id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn iso_matches_chrono() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut times = vec![0, -1, 59, 86_399, 86_400, 951_782_400, 951_868_800, 4_107_542_400, -62_167_219_200, 253_402_300_799];
+        for _ in 0..100_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            times.push((seed % 315_537_897_600) as i64 - 62_167_219_200);
+        }
+        for ts in times {
+            let chrono = chrono::DateTime::from_timestamp(ts, 0).unwrap().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            assert_eq!(std::str::from_utf8(&super::iso_bytes(ts)).unwrap(), chrono, "{ts}");
+            assert_eq!(super::iso(ts), chrono);
+        }
     }
 }

@@ -87,12 +87,19 @@ pub struct Session {
     pub kind: ClientKind,
     pub identity: Identity,
     pub login_time: Instant,
-    last_seen: AtomicI64,
+    polled: Polled,
     pub state: Mutex<SessionState>,
-    /// Pending bancho packets (stable only).
-    queue: Mutex<Vec<u8>>,
     /// Notification websocket of a lazer client, if connected.
     pub lazer_events: Mutex<Option<mpsc::UnboundedSender<serde_json::Value>>>,
+}
+
+/// What every bancho poll writes, on a cache line of its own: other threads read `identity`
+/// (online lists, presence) and would otherwise lose that line to each poll's writes.
+#[repr(align(64))]
+struct Polled {
+    last_seen: AtomicI64,
+    /// Pending bancho packets (stable only).
+    queue: Mutex<Vec<u8>>,
 }
 
 impl Session {
@@ -102,9 +109,8 @@ impl Session {
             kind,
             identity,
             login_time: Instant::now(),
-            last_seen: AtomicI64::new(now()),
+            polled: Polled { last_seen: AtomicI64::new(now()), queue: Mutex::new(Vec::new()) },
             state: Mutex::new(state),
-            queue: Mutex::new(Vec::new()),
             lazer_events: Mutex::new(None),
         }
     }
@@ -113,22 +119,27 @@ impl Session {
         self.identity.id
     }
 
+    /// Most polls land in the same second as the last one; skipping the unchanged store keeps
+    /// the line shared instead of taking it exclusive on every poll.
     pub fn touch(&self) {
-        self.last_seen.store(now(), Ordering::Relaxed);
+        let now = now();
+        if self.polled.last_seen.load(Ordering::Relaxed) != now {
+            self.polled.last_seen.store(now, Ordering::Relaxed);
+        }
     }
 
     pub fn last_seen(&self) -> i64 {
-        self.last_seen.load(Ordering::Relaxed)
+        self.polled.last_seen.load(Ordering::Relaxed)
     }
 
     pub fn enqueue(&self, data: &[u8]) {
         if self.kind == ClientKind::Stable {
-            self.queue.lock().extend_from_slice(data);
+            self.polled.queue.lock().extend_from_slice(data);
         }
     }
 
     pub fn dequeue(&self) -> Vec<u8> {
-        std::mem::take(&mut *self.queue.lock())
+        std::mem::take(&mut *self.polled.queue.lock())
     }
 
     pub fn send_lazer_event(&self, event: serde_json::Value) {
