@@ -163,7 +163,7 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
     let stable = app.online.stable(player.id32()).is_some();
     let lazer = app.online.lazer(player.id32()).is_some();
     let banner = crate::images::banner_url(&app, player.id);
-    let country = crate::country::name(&player.country).unwrap_or(&player.country);
+    let country = crate::country::name(&player.country).unwrap_or("Unknown country");
     let scope = if mode.is_some() { "in this mode " } else { "" };
     let body = html! {
         @if restricted { div.notice.error { strong { "Restricted player" } " · This profile is only visible to administrators." } }
