@@ -16,7 +16,7 @@ Running everything on your own PC instead is covered in the [README](../README.m
 
 ## Quickstart: VPS + Caddy
 
-Any small Linux VPS works; Shrine uses well under 1 GB of RAM. These steps assume Debian or Ubuntu and a domain you control. `example.com` stands for your domain throughout.
+Any small Linux VPS works; Shrine uses well under 1 GB of RAM ([measured on an e2-micro](performance.md)). These steps assume Debian or Ubuntu and a domain you control. `example.com` stands for your domain throughout.
 
 **1. DNS.** Add an `A` record `*.example.com` pointing at the VPS's public IP (or one record per name above). On GCP, also tick *Allow HTTP traffic* and *Allow HTTPS traffic* on the VM.
 

@@ -51,7 +51,7 @@ flowchart LR
 
 ## Setup
 
-**Hosting a server for others?** Follow [docs/self-hosting.md](docs/self-hosting.md): a VPS with Caddy, Cloudflare Tunnel or Tailscale, in four steps. The rest of this section runs Shrine on your own PC under `shrine.localhost`.
+**Hosting a server for others?** Follow [docs/self-hosting.md](docs/self-hosting.md): a VPS with Caddy, Cloudflare Tunnel or Tailscale, in four steps. A free-tier GCP e2-micro is enough; see [docs/performance.md](docs/performance.md). The rest of this section runs Shrine on your own PC under `shrine.localhost`.
 
 You need Rust 1.100 (`rust-toolchain.toml` selects it).
 
