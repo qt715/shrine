@@ -289,6 +289,16 @@ pub struct Room {
     pub next_countdown: i64,
 }
 impl Room {
+    /// Everyone who took part: past participants, users in the room now and ranked players.
+    pub fn everyone(&self) -> BTreeSet<i32> {
+        self.participants
+            .iter()
+            .copied()
+            .chain(self.users.iter().map(|u| u.id))
+            .chain(self.matchmaking.iter().flat_map(|m| m.players.keys().copied()))
+            .collect()
+    }
+
     pub fn read(r: &mut Reader<'_>, host: i32) -> Result<Self> {
         ensure!(r.array_len()? == 9, "Invalid room");
         r.int()?;

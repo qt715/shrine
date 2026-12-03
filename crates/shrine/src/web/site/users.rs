@@ -119,17 +119,22 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
         };
         let pinned: Vec<ScoreRow> = sqlx::query_as(
             "SELECT s.*, u.username, u.country FROM lazer_pins p JOIN scores s ON s.id=p.score_id JOIN users u ON u.id=s.user_id
-             WHERE p.user_id=? AND s.user_id=? AND (?3 IS NULL OR s.mode=?3) ORDER BY s.pp DESC, s.id DESC LIMIT 50",
+             WHERE p.user_id=?1 AND s.user_id=?2 AND (?3 IS NULL OR s.mode=?3) ORDER BY s.pp DESC, s.id DESC LIMIT 50",
         )
         .bind(player.id)
         .bind(player.id)
         .bind(mode)
         .fetch_all(&mut *conn)
         .await?;
-        let best: Vec<ScoreRow> = sqlx::query_as(
+        // Two statements, not `?2 IS NULL OR mode = ?2`: a prepared statement gets one plan, and
+        // each case needs its own index (user_best_pp_overall vs user_best_pp_rank) to avoid a sort.
+        let best: Vec<ScoreRow> = sqlx::query_as(if mode.is_some() {
             "SELECT s.*, u.username, u.country FROM user_best_pp bp JOIN scores s ON s.id=bp.score_id JOIN users u ON u.id=s.user_id
-             WHERE bp.user_id=? AND (?2 IS NULL OR bp.mode=?2) ORDER BY bp.pp DESC, bp.score_id ASC LIMIT 50",
-        )
+             WHERE bp.user_id=?1 AND bp.mode=?2 ORDER BY bp.pp DESC, bp.score_id ASC LIMIT 50"
+        } else {
+            "SELECT s.*, u.username, u.country FROM user_best_pp bp JOIN scores s ON s.id=bp.score_id JOIN users u ON u.id=s.user_id
+             WHERE bp.user_id=?1 AND ?2 IS NULL ORDER BY bp.pp DESC, bp.score_id ASC LIMIT 50"
+        })
         .bind(player.id)
         .bind(mode)
         .fetch_all(&mut *conn)
@@ -139,7 +144,7 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
         } else {
             sqlx::query_as(
                 "SELECT s.*, u.username, u.country FROM map_firsts f JOIN scores s ON s.id=f.score_id JOIN users u ON u.id=s.user_id
-                 WHERE f.user_id=? AND (?2 IS NULL OR f.mode=?2) ORDER BY f.created_at DESC LIMIT 50",
+                 WHERE f.user_id=?1 AND (?2 IS NULL OR f.mode=?2) ORDER BY f.created_at DESC LIMIT 50",
             )
             .bind(player.id)
             .bind(mode)

@@ -35,7 +35,15 @@ pub fn user_notify(app: &AppState, user: i32, target: &str, argc: usize, args: i
 }
 
 pub async fn persist(app: &AppState, room: &Room) -> Result<()> {
-    sqlx::query("UPDATE lazer_rooms SET data = ? WHERE id = ?").bind(serde_json::to_string(room)?).bind(room.id).execute(&app.db).await?;
+    let ids = serde_json::to_string(&room.everyone())?;
+    let mut tx = app.db.begin().await?;
+    sqlx::query("UPDATE lazer_rooms SET data = ? WHERE id = ?").bind(serde_json::to_string(room)?).bind(room.id).execute(&mut *tx).await?;
+    sqlx::query("INSERT OR IGNORE INTO lazer_room_participants (user_id, room_id) SELECT value, ? FROM json_each(?)")
+        .bind(room.id)
+        .bind(ids)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 

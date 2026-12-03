@@ -48,15 +48,6 @@ fn ended(room: &Room) -> bool {
     room.state == 3 || room.ends.is_some_and(|end| end <= crate::online::now())
 }
 
-fn participants(room: &Room) -> BTreeSet<i32> {
-    room.participants
-        .iter()
-        .copied()
-        .chain(room.users.iter().map(|u| u.id))
-        .chain(room.matchmaking.iter().flat_map(|m| m.players.keys().copied()))
-        .collect()
-}
-
 async fn person(app: &AppState, id: i32) -> anyhow::Result<Markup> {
     Ok(match users::by_id(&app.db, i64::from(id)).await? {
         Some(user) if user.privileges & 1 != 0 => fmt::user_link(user.id, &user.username, &user.country),
@@ -78,7 +69,7 @@ async fn summary(app: &AppState, room: &Room, user: Option<i32>) -> anyhow::Resu
         name: room.settings.name.clone(),
         kind: kind(room),
         starts: room.starts,
-        participants: participants(room).len(),
+        participants: room.everyone().len(),
         ended: ended(room),
         maps: room.playlist.len(),
         host: person(app, room.host).await?,
@@ -88,12 +79,14 @@ async fn summary(app: &AppState, room: &Room, user: Option<i32>) -> anyhow::Resu
 
 /// Rooms `user_id` participated in, newest first. Old, incompatible snapshots are skipped.
 pub async fn user_rooms(app: &AppState, user_id: i64, limit: i64) -> anyhow::Result<Vec<RoomSummary>> {
-    let rows: Vec<String> = sqlx::query_scalar("SELECT data FROM lazer_rooms ORDER BY id DESC LIMIT 500").fetch_all(&app.db).await?;
-    let mut rooms: Vec<Room> = rows
-        .iter()
-        .filter_map(|data| serde_json::from_str(data).ok())
-        .filter(|r| participants(r).iter().any(|&id| i64::from(id) == user_id))
-        .collect();
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT r.data FROM lazer_room_participants p JOIN lazer_rooms r ON r.id = p.room_id WHERE p.user_id = ? ORDER BY p.room_id DESC LIMIT ?",
+    )
+    .bind(user_id)
+    .bind(limit)
+    .fetch_all(&app.db)
+    .await?;
+    let mut rooms: Vec<Room> = rows.iter().filter_map(|data| serde_json::from_str(data).ok()).collect();
     rooms.sort_by_key(|r| std::cmp::Reverse((r.starts, r.id)));
     let mut result = Vec::new();
     for room in rooms.iter().take(limit.max(0) as usize) {
@@ -134,27 +127,32 @@ async fn index(State(app): State<AppState>, viewer: Viewer, Query(q): Query<Filt
     let tab = if q.tab.as_deref() == Some("ended") { "ended" } else { "active" };
     let filter = q.kind.as_deref().unwrap_or("all");
     let page = q.page.unwrap_or(1).clamp(1, 100_000);
-    // Filter after deserialisation so incompatible historical rows never break browsing or pagination.
-    let data: Vec<String> = sqlx::query_scalar("SELECT data FROM lazer_rooms ORDER BY id DESC").fetch_all(&app.db).await?;
-    let mut rooms: Vec<Room> = data
-        .iter()
-        .filter_map(|d| serde_json::from_str(d).ok())
-        .filter(|r: &Room| {
-            ended(r) == (tab == "ended")
-                && match filter {
-                    "multiplayer" => matches!(r.settings.kind, 1 | 2),
-                    "playlists" => r.settings.kind == 0,
-                    "ranked" => r.settings.kind == 4,
-                    "quick" => r.settings.kind == 3,
-                    _ => true,
-                }
-        })
-        .collect();
-    rooms.sort_by_key(|r| std::cmp::Reverse((r.starts, r.id)));
-    let offset = ((page - 1) * 20) as usize;
-    let more = rooms.len() > offset + 20;
+    let kinds: &[i64] = match filter {
+        "multiplayer" => &[1, 2],
+        "playlists" => &[0],
+        "ranked" => &[4],
+        "quick" => &[3],
+        _ => &[],
+    };
+    let kinds = serde_json::to_string(kinds).unwrap_or_default();
+    // `ended()` in SQL, so only the requested page is read and deserialised.
+    let data: Vec<String> = sqlx::query_scalar(
+        "SELECT data FROM lazer_rooms
+         WHERE json_valid(data)
+           AND (json_extract(data, '$.state') = 3 OR coalesce(json_extract(data, '$.ends') <= unixepoch(), 0)) = ?1
+           AND (json_array_length(?2) = 0 OR json_extract(data, '$.settings.kind') IN (SELECT value FROM json_each(?2)))
+         ORDER BY starts DESC, id DESC LIMIT 21 OFFSET ?3",
+    )
+    .bind(tab == "ended")
+    .bind(&kinds)
+    .bind((page - 1) * 20)
+    .fetch_all(&app.db)
+    .await?;
+    let more = data.len() > 20;
+    // Rows stored by older, incompatible builds are skipped rather than breaking the list.
+    let rooms: Vec<Room> = data.iter().take(20).filter_map(|d| serde_json::from_str(d).ok()).collect();
     let mut summaries = Vec::new();
-    for room in rooms.iter().skip(offset).take(20) {
+    for room in &rooms {
         summaries.push(summary(&app, room, None).await?);
     }
     Ok(layout(
@@ -242,7 +240,7 @@ async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>
         .await?
         .ok_or(SiteError::NotFound)?;
     let room: Room = serde_json::from_str(&data).map_err(|_| SiteError::NotFound)?;
-    let ids = participants(&room);
+    let ids = room.everyone();
     let mut people = BTreeMap::new();
     for &uid in ids.iter().chain(std::iter::once(&room.host)) {
         if let std::collections::btree_map::Entry::Vacant(entry) = people.entry(uid) {
@@ -414,7 +412,7 @@ fn score_table(scores: &[ScoreRow]) -> Markup {
 
 #[cfg(test)]
 mod tests {
-    use super::aggregate;
+    use super::{RoomSummary, aggregate, router, user_rooms};
 
     #[test]
     fn playlist_totals_use_best_attempt_per_item_and_keep_ties_stable() {
@@ -424,5 +422,76 @@ mod tests {
             vec![(2, 200, 2), (3, 200, 1), (4, 50, 1)]
         );
         assert!(aggregate([]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn room_history_comes_from_participants_and_lists_page_in_sql() {
+        use crate::signalr::multiplayer::{
+            self,
+            model::{Item, Room, Settings, User},
+        };
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+
+        let mut config = crate::config::Config::example();
+        config.data_dir = std::env::temp_dir().join(format!("shrine-test-rooms-{}", uuid::Uuid::new_v4()));
+        let app = crate::state::App::new(config).await.unwrap();
+        let item = Item {
+            id: 1,
+            owner: 1,
+            map: 75,
+            checksum: "abc".into(),
+            ruleset: 0,
+            required: serde_json::json!([]),
+            allowed: serde_json::json!([]),
+            expired: false,
+            order: 1,
+            played: None,
+            stars: 3.5,
+            freestyle: false,
+        };
+        let store = async |name: &str, kind: i64, starts: i64, ended: bool, users: &[i32], past: &[i32]| {
+            let settings = Settings {
+                name: name.into(),
+                item: 1,
+                password: String::new(),
+                kind,
+                queue: 0,
+                auto_start: 0,
+                auto_skip: false,
+                max: None,
+            };
+            let mut room = Room::new(settings, vec![item.clone()], 1, "realtime".into());
+            room.id = sqlx::query("INSERT INTO lazer_rooms (data) VALUES ('{}')").execute(&app.db).await.unwrap().last_insert_rowid();
+            room.starts = starts;
+            room.state = if ended { 3 } else { 0 };
+            room.users = users.iter().map(|&id| User::new(id)).collect();
+            room.participants = past.iter().copied().collect();
+            multiplayer::persist(&app, &room).await.unwrap();
+            room.id
+        };
+        let old = store("Old lobby", 1, 100, true, &[], &[7, 8]).await;
+        let live = store("Live lobby", 2, 300, false, &[7], &[]).await;
+        let playlist = store("Weekly playlist", 0, 200, false, &[], &[9]).await;
+
+        let ids = |rooms: Vec<RoomSummary>| rooms.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(user_rooms(&app, 7, 10).await.unwrap()), vec![live, old], "current users and past participants, newest first");
+        assert_eq!(ids(user_rooms(&app, 9, 10).await.unwrap()), vec![playlist]);
+        assert!(user_rooms(&app, 10, 10).await.unwrap().is_empty());
+
+        let page = |path: &'static str| {
+            let web = router().with_state(app.clone());
+            async move {
+                let response = web.oneshot(axum::http::Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+                String::from_utf8(to_bytes(response.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap()
+            }
+        };
+        let active = page("/multiplayer/rooms").await;
+        assert!(active.find("Live lobby").unwrap() < active.find("Weekly playlist").unwrap(), "newest start first");
+        assert!(!active.contains("Old lobby"));
+        let ended = page("/multiplayer/rooms?tab=ended").await;
+        assert!(ended.contains("Old lobby") && !ended.contains("Live lobby"));
+        let playlists = page("/multiplayer/rooms?kind=playlists").await;
+        assert!(playlists.contains("Weekly playlist") && !playlists.contains("Live lobby"));
     }
 }
