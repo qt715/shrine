@@ -207,21 +207,74 @@ pub fn md5_hex(data: impl AsRef<[u8]>) -> String {
 /// Passwords are stored as a salted Argon2id hash (OWASP's parameters: 19 MiB, 2 passes) over the
 /// lowercase hex md5, because stable only ever sends the md5. lazer and the website hash the
 /// plaintext they receive the same way first. The PHC string carries salt and parameters.
-pub fn hash_password_md5(password_md5: &str) -> anyhow::Result<String> {
-    use argon2::password_hash::PasswordHasher;
-    let hash = argon2::Argon2::default().hash_password(password_md5.to_ascii_lowercase().as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?;
+pub fn hash_password_md5_with_memory(password_md5: &str, memory: &mut Vec<argon2::Block>) -> anyhow::Result<String> {
+    use argon2::password_hash::{
+        generate_salt,
+        phc::{Output, ParamsString, PasswordHash, Salt},
+    };
+    let hasher = argon2::Argon2::default();
+    let blocks_len = hasher.params().block_count();
+    if memory.len() < blocks_len {
+        memory.resize(blocks_len, argon2::Block::new());
+    }
+    let salt_bytes = generate_salt();
+    let salt = Salt::new(&salt_bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let output_len = hasher.params().output_len().unwrap_or(argon2::Params::DEFAULT_OUTPUT_LEN);
+    let mut buf = [0u8; Output::MAX_LENGTH];
+    let out = buf.get_mut(..output_len).ok_or_else(|| anyhow::anyhow!("invalid Argon2id output length"))?;
+    hasher
+        .hash_password_into_with_memory(password_md5.to_ascii_lowercase().as_bytes(), &salt, out, &mut memory[..blocks_len])
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let hash = PasswordHash {
+        algorithm: argon2::Algorithm::default().ident(),
+        version: Some(argon2::Version::default().into()),
+        params: ParamsString::try_from(hasher.params()).map_err(|e| anyhow::anyhow!("{e}"))?,
+        salt: Some(salt),
+        hash: Some(Output::new(out).map_err(|e| anyhow::anyhow!("{e}"))?),
+    };
     Ok(hash.to_string())
 }
 
-/// Checks a password md5 against a stored hash: Argon2id, or bcrypt from before Argon2id
-/// (see [`needs_rehash`]).
-pub fn verify_password_md5(password_md5: &str, hash: &str) -> bool {
-    use argon2::password_hash::{PasswordVerifier, phc::PasswordHash};
+/// Checks a password md5 against a stored hash: Argon2id (reusing `memory` when large enough),
+/// or bcrypt from before Argon2id (see [`needs_rehash`]).
+pub fn verify_password_md5_with_memory(password_md5: &str, hash: &str, memory: &mut Vec<argon2::Block>) -> bool {
+    use argon2::password_hash::phc::{Output, PasswordHash};
     let candidate = password_md5.to_ascii_lowercase();
     if hash.starts_with("$2") {
         return bcrypt::verify(candidate, hash).unwrap_or(false);
     }
-    PasswordHash::new(hash).is_ok_and(|parsed| argon2::Argon2::default().verify_password(candidate.as_bytes(), &parsed).is_ok())
+    let Ok(parsed) = PasswordHash::new(hash) else {
+        return false;
+    };
+    let (Some(salt), Some(expected)) = (&parsed.salt, &parsed.hash) else {
+        return false;
+    };
+    let Ok(alg) = argon2::Algorithm::try_from(parsed.algorithm.as_str()) else {
+        return false;
+    };
+    let Ok(version) = parsed.version.map(argon2::Version::try_from).transpose() else {
+        return false;
+    };
+    let Ok(params) = argon2::Params::try_from(&parsed) else {
+        return false;
+    };
+    let output_len = params.output_len().unwrap_or(argon2::Params::DEFAULT_OUTPUT_LEN);
+    let mut buf = [0u8; Output::MAX_LENGTH];
+    let Some(out) = buf.get_mut(..output_len) else {
+        return false;
+    };
+    let blocks_len = params.block_count();
+    let hasher = argon2::Argon2::new(alg, version.unwrap_or_default(), params);
+    if memory.len() < blocks_len {
+        if blocks_len <= argon2::Params::DEFAULT_M_COST as usize {
+            memory.resize(blocks_len, argon2::Block::new());
+        } else {
+            return hasher.hash_password_into(candidate.as_bytes(), salt, out).is_ok()
+                && Output::new(out).is_ok_and(|computed| &computed == expected);
+        }
+    }
+    hasher.hash_password_into_with_memory(candidate.as_bytes(), salt, out, &mut memory[..blocks_len]).is_ok()
+        && Output::new(out).is_ok_and(|computed| &computed == expected)
 }
 
 /// Whether a stored hash predates Argon2id and should be replaced at the next successful login.
@@ -273,5 +326,20 @@ mod tests {
         let last = ct.len() - 1;
         ct[last] ^= 0xff;
         assert!(cipher.decrypt_cbc(&[0; 32], &ct).is_none());
+    }
+
+    #[test]
+    fn reusable_argon2_memory_matches_default_argon2() {
+        use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
+        let md5 = md5_hex("correct horse");
+        let mut mem = Vec::new();
+        let h1 = hash_password_md5_with_memory(&md5, &mut mem).unwrap();
+        assert!(argon2::Argon2::default().verify_password(md5.as_bytes(), &PasswordHash::new(&h1).unwrap()).is_ok());
+        assert!(verify_password_md5_with_memory(&md5, &h1, &mut mem));
+        assert!(!verify_password_md5_with_memory(&md5_hex("wrong"), &h1, &mut mem));
+
+        let h2 = argon2::Argon2::default().hash_password(md5.as_bytes()).unwrap().to_string();
+        assert!(verify_password_md5_with_memory(&md5, &h2, &mut mem));
+        assert!(!verify_password_md5_with_memory(&md5_hex("wrong"), &h2, &mut mem));
     }
 }

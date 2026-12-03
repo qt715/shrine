@@ -99,20 +99,74 @@ pub fn validate_password(password: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Password hashes computed at once. Each Argon2id run takes 19 MiB, and failed logins aren't
-/// cached, so without a bound a burst of 64 wrong passwords used 1.3 GiB: more than a small VPS has.
-static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Fixed pool of dedicated threads for password hashing, each reusing a single 19 MiB Argon2id
+/// scratch buffer (released after idle). Avoiding tokio's blocking pool prevents mimalloc from
+/// retaining 19+ MiB segments across many short-lived worker threads during failed-login bursts.
+const HASH_WORKERS: usize = 2;
 
-/// Runs a password hash or check on the blocking pool, at most [`HASHING`] at a time.
-async fn hashing<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    let _permit = HASHING.acquire().await?;
-    Ok(tokio::task::spawn_blocking(work).await?)
+type HashJob = Box<dyn FnOnce(&mut Vec<argon2::Block>) + Send + 'static>;
+
+struct HashPool {
+    queue: std::sync::Mutex<std::collections::VecDeque<HashJob>>,
+    ready: std::sync::Condvar,
 }
 
-/// Argon2id hash of a password md5 (see [`crypto::hash_password_md5`]).
+static HASH_POOL: std::sync::LazyLock<std::sync::Arc<HashPool>> = std::sync::LazyLock::new(|| {
+    let pool =
+        std::sync::Arc::new(HashPool { queue: std::sync::Mutex::new(std::collections::VecDeque::new()), ready: std::sync::Condvar::new() });
+    for i in 0..HASH_WORKERS {
+        let pool = pool.clone();
+        std::thread::Builder::new()
+            .name(format!("argon2-{i}"))
+            .spawn(move || {
+                let mut memory = Vec::new();
+                loop {
+                    let job = {
+                        let mut q = pool.queue.lock().unwrap();
+                        if q.is_empty() {
+                            if memory.is_empty() {
+                                while q.is_empty() {
+                                    q = pool.ready.wait(q).unwrap();
+                                }
+                            } else {
+                                let (guard, _) = pool.ready.wait_timeout(q, std::time::Duration::from_secs(10)).unwrap();
+                                q = guard;
+                                if q.is_empty() {
+                                    memory = Vec::new();
+                                    continue;
+                                }
+                            }
+                        }
+                        q.pop_front()
+                    };
+                    if let Some(job) = job {
+                        job(&mut memory);
+                    }
+                }
+            })
+            .expect("spawning password-hash worker thread");
+    }
+    pool
+});
+
+/// Runs a password hash or check on the fixed [`HASH_POOL`], reusing each worker's Argon2id memory.
+async fn hashing<T: Send + 'static>(work: impl FnOnce(&mut Vec<argon2::Block>) -> T + Send + 'static) -> Result<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let job: HashJob = Box::new(move |memory| {
+        let _ = tx.send(work(memory));
+    });
+    {
+        let mut q = HASH_POOL.queue.lock().unwrap();
+        q.push_back(job);
+    }
+    HASH_POOL.ready.notify_one();
+    Ok(rx.await?)
+}
+
+/// Argon2id hash of a password md5 (see [`crypto::hash_password_md5_with_memory`]).
 pub async fn hash_password(password_md5: &str) -> Result<String> {
     let md5 = password_md5.to_owned();
-    hashing(move || crypto::hash_password_md5(&md5)).await?
+    hashing(move |mem| crypto::hash_password_md5_with_memory(&md5, mem)).await?
 }
 
 pub async fn create(db: &SqlitePool, username: &str, email: &str, password_plain: &str, country: &str) -> Result<i64> {
@@ -155,7 +209,7 @@ impl AuthCache {
         }
         let hash = user.password_hash.clone();
         let candidate = md5.clone();
-        let ok = hashing(move || crypto::verify_password_md5(&candidate, &hash)).await.unwrap_or(false);
+        let ok = hashing(move |mem| crypto::verify_password_md5_with_memory(&candidate, &hash, mem)).await.unwrap_or(false);
         if ok {
             self.verified.insert(user.id, (user.password_hash.clone(), md5));
         }
