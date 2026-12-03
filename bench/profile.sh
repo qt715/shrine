@@ -5,7 +5,7 @@
 #
 # stat (default) prints CPU time and instructions per request with IPC, branch and L1 miss
 # rates from the hardware counters; record writes $WORK/<endpoint>.data for `perf report`.
-# Endpoints: stable-getscores lazer-leaderboard lazer-me web-home web-rankings web-profile
+# Endpoints: bancho-poll stable-getscores lazer-leaderboard lazer-me web-home web-rankings web-profile
 # web-beatmap. Needs perf (PERF, default `perf`), oha, jq and python3, and a seeded $WORK from
 # bench/run.sh. Counting your own processes' user-space events works at the default
 # kernel.perf_event_paranoid=2; build with `-C force-frame-pointers=yes` and pass
@@ -44,6 +44,10 @@ PW=$(printf benchbench1 | md5sum | cut -d' ' -f1)
 TOKEN=$(curl -sf -H "$H" -X POST $U/oauth/token -d grant_type=password -d username=Bench -d password=benchbench1 \
   -d client_id=5 -d client_secret=x -d 'scope=*' | jq -r .access_token)
 case $EP in
+  bancho-poll)
+    CHO=$(curl -s -D - -o /dev/null -H 'Host: c.bench.localhost' -A osu! \
+      --data-binary "$(printf 'Bench\n%s\nb20250107|0|0|x:y:z:w:v:|0\n' "$PW")" $U/ | tr -d '\r' | awk 'tolower($1)=="cho-token:"{print $2}')
+    ARGS=(-m POST -H 'Host: c.bench.localhost' -H "osu-token: $CHO" -A osu! "$U/") ;;
   stable-getscores) ARGS=(-H "$H" "$U/web/osu-osz2-getscores.php?us=Bench&ha=$PW&c=$MD5&m=0&v=1&f=x") ;;
   lazer-leaderboard) ARGS=(-H "$H" -H "Authorization: Bearer $TOKEN" "$U/api/v2/beatmaps/$MAP/scores?type=global&mode=osu") ;;
   lazer-me) ARGS=(-H "$H" -H "Authorization: Bearer $TOKEN" "$U/api/v2/me") ;;
@@ -53,7 +57,8 @@ case $EP in
   web-beatmap) ARGS=(-H "$H" "$U/beatmapsets/$SET?b=$MAP") ;;
   *) echo "unknown endpoint $EP" >&2; exit 1 ;;
 esac
-curl -s -o /dev/null "${ARGS[@]}"
+# One warm-up request (bancho-poll's login already was one, and its args are oha's).
+[ "$EP" = bancho-poll ] || curl -s -o /dev/null "${ARGS[@]}"
 if [ "$MODE" = stat ]; then
   "$PERF" stat -x, -e task-clock,cycles:u,instructions:u,branches:u,branch-misses:u,L1-dcache-loads:u,L1-dcache-load-misses:u \
     -p $PID -- sleep "$SECS" 2> "$WORK/$EP.stat" &

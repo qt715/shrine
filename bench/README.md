@@ -1,6 +1,6 @@
 # Benchmark
 
-`bench/run.sh` measures Shrine under load on a synthetic public-server dataset: 2000 players, 600 ranked maps, 200k scores (3000 on the logged-in account `Bench`). No network access and no real data: the beatmap mirror is pointed at a dead port, and a run that reaches it prints a warning.
+`bench/run.sh` measures Shrine under load on a synthetic public-server dataset: 2000 players, 600 ranked maps, 200k scores (3000 on the logged-in account `Bench`, which ranks mid-table in osu! pp). No network access and no real data: the beatmap mirror is pointed at a dead port, and a run that reaches it prints a warning.
 
 ```sh
 cargo build --release
@@ -23,18 +23,18 @@ GCP e2-micro: 2 vCPUs that share 0.25 of a core sustained (bursting higher), 1 G
 
 | Endpoint | req/s | p50 | p99 |
 |---|---|---|---|
-| bancho-poll | 197,084 | 0 ms | 0.2 ms |
-| stable-getscores | 10,608 | 1.5 ms | 2.3 ms |
-| lazer-leaderboard | 7,045 | 2.0 ms | 3.7 ms |
-| lazer-me | 5,150 | 3.0 ms | 5.0 ms |
-| web-home | 75,184 | 0.1 ms | 0.3 ms |
-| web-rankings | 15,148 | 0.9 ms | 1.6 ms |
-| web-profile | 3,649 | 4.1 ms | 6.8 ms |
-| web-beatmap | 6,981 | 2.1 ms | 3.8 ms |
-| failed-logins (401s, Argon2id) | 225 | 71 ms | 74 ms |
-| score-submit (sequential) | | 2.7 ms | p90 6.7 ms |
+| bancho-poll | 172,526 | 0 ms | 0.2 ms |
+| stable-getscores | 45,476 | 0.3 ms | 0.6 ms |
+| lazer-leaderboard | 15,099 | 0.9 ms | 2.4 ms |
+| lazer-me | 11,069 | 1.4 ms | 2.3 ms |
+| web-home | 71,072 | 0.2 ms | 0.3 ms |
+| web-rankings | 14,477 | 1.0 ms | 1.7 ms |
+| web-profile | 5,505 | 2.4 ms | 6.0 ms |
+| web-beatmap | 9,526 | 1.7 ms | 3.0 ms |
+| failed-logins (401s, Argon2id) | 229 | 70 ms | 73 ms |
+| score-submit (sequential) | | 2.3 ms | p90 5.5 ms |
 
-Peak RSS 282 MiB, most of it the memory-mapped database counted once per connection; Shrine's own memory (RssAnon) was 77 MiB at the end.
+Peak RSS 311 MiB, most of it the memory-mapped database counted once per connection; Shrine's own memory (RssAnon) was 86 MiB at the end. Closed-loop req/s on a shared desktop moves by 10-20% between runs (bancho-poll most); `bench/profile.sh <binary> <endpoint>` gives CPU time per request, which doesn't.
 
 These closed-loop numbers are fair only because client and server share a machine. From farther away, 16 clients that each wait for an answer measure the round trip instead (16 / 38 ms ≈ 420 req/s), whatever the server does.
 

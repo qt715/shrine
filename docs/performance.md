@@ -35,16 +35,16 @@ Earlier versions of this page reported requests per second for 16 clients 35 ms 
 
 | Endpoint | Requests/s | p50 | p99 |
 |---|---|---|---|
-| Bancho poll | 197,084 | 0 ms | 0.2 ms |
-| stable leaderboard | 10,608 | 1.5 ms | 2.3 ms |
-| lazer leaderboard | 7,045 | 2.0 ms | 3.7 ms |
-| lazer profile (`/me`) | 5,150 | 3.0 ms | 5.0 ms |
-| Website home | 75,184 | 0.1 ms | 0.3 ms |
-| Website rankings | 15,148 | 0.9 ms | 1.6 ms |
-| Website profile | 3,649 | 4.1 ms | 6.8 ms |
-| Website beatmap page | 6,981 | 2.1 ms | 3.8 ms |
-| Score submission (one at a time) | | 2.7 ms | 6.7 ms (p90) |
+| Bancho poll | 172,526 | 0 ms | 0.2 ms |
+| stable leaderboard | 45,476 | 0.3 ms | 0.6 ms |
+| lazer leaderboard | 15,099 | 0.9 ms | 2.4 ms |
+| lazer profile (`/me`) | 11,069 | 1.4 ms | 2.3 ms |
+| Website home | 71,072 | 0.2 ms | 0.3 ms |
+| Website rankings | 14,477 | 1.0 ms | 1.7 ms |
+| Website profile | 5,505 | 2.4 ms | 6.0 ms |
+| Website beatmap page | 9,526 | 1.7 ms | 3.0 ms |
+| Score submission (one at a time) | | 2.3 ms | 5.5 ms (p90) |
 
-Shrine's own memory at the end of the run: 77 MiB.
+Shrine's own memory at the end of the run: 86 MiB. The e2-micro table above was measured before the in-memory pp rankings, raw SQLite reads and faster JSON output; on this machine and data, the version before them served 8,474 lazer leaderboards, 3,481 `/me` and 2,110 website profiles a second.
 
 Run it yourself with `cargo build --release && bench/run.sh`; `bench/profile.sh` reads the CPU's hardware counters for one endpoint.
