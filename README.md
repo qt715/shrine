@@ -3,7 +3,7 @@
 A private osu! server in Rust. One binary serves:
 
 - **osu!stable** through the bancho protocol plus the `osu.<domain>/web/*` endpoints. You connect with stable's built-in `-devserver` flag.
-- **osu!lazer** through an osu-web style API v2, OAuth, the chat notification socket and SignalR (MessagePack) hubs. You connect with the separate endpoint launcher, [`lazer-devserver-patcher`](../lazer-devserver-patcher), because lazer has no devserver flag.
+- **osu!lazer** through an osu-web style API v2, OAuth, the chat notification socket and SignalR (MessagePack) hubs. lazer has no devserver flag, so it needs a launcher that points it at the server; see [osu!lazer](#osulazer) for what that means today.
 
 Both clients share accounts, friends, chat, presence and pp. A stable player sees lazer players online and can chat with them, and the reverse works too.
 
@@ -91,7 +91,9 @@ Registration from the login screen works, or use `shrine user add`.
 
 ### osu!lazer
 
-lazer removed its devserver switch, and it only talks HTTPS. Launch it through `lazer-server` from `../lazer-devserver-patcher`:
+> **Experimental, and the launcher isn't public yet.** lazer removed its devserver switch, so it can only reach Shrine through a separate launcher, `lazer-server` (lazer-devserver-patcher). That launcher is private for now and has only been tested on its author's Linux machine. It may not work on yours, and nothing about it is guaranteed. The server side of lazer support is complete and covered by tests; stable is the supported way to play.
+
+With the launcher, lazer is started like this:
 
 ```sh
 lazer-server --ca-cert /path/to/shrine/data/certs/ca.crt https://osu.shrine.localhost
@@ -99,9 +101,9 @@ lazer-server --ca-cert /path/to/shrine/data/certs/ca.crt https://osu.shrine.loca
 lazer-server --ca-cert …/ca.crt https://osu.shrine.localhost -- ~/Downloads/map.osz
 ```
 
-The launcher starts the stock, unmodified lazer with a CoreCLR startup profiler attached. The profiler rewrites the IL of `OsuGameBase.CreateEndpoints` and a few session-local hooks (trusted image hosts, a separate saved login per server, disabled update checks and official metadata cache); the launcher's README lists them. It refuses to start if a patched method's contract changes. `--ca-cert` builds a private CA bundle and points only the child's `SSL_CERT_FILE` at it, so nothing is installed system-wide. Shrine has no beatmap submission service, so set `beatmap_submission = false` in the launcher profile (or pass `--no-beatmap-submission`) to hide the editor's upload entry.
+The launcher starts the stock, unmodified lazer with a CoreCLR startup profiler attached. The profiler rewrites the IL of `OsuGameBase.CreateEndpoints` and a few session-local hooks (trusted image hosts, a separate saved login per server, disabled update checks and official metadata cache); the launcher documents them. It refuses to start if a patched method's contract changes. `--ca-cert` builds a private CA bundle and points only the child's `SSL_CERT_FILE` at it, so nothing is installed system-wide. Shrine has no beatmap submission service, so set `beatmap_submission = false` in the launcher profile (or pass `--no-beatmap-submission`) to hide the editor's upload entry.
 
-Why not `LD_PRELOAD`? lazer's endpoints live in managed .NET code that CoreCLR JIT-compiles. An `LD_PRELOAD` library could only reach it by hooking CoreCLR internals at unstable native offsets. The profiler API is CoreCLR's supported, environment-variable-activated injection point, the same idea done properly. It also works on Windows, which `LD_PRELOAD` can't. Startup hooks are disabled in lazer's runtimeconfig, so that route is closed. See the launcher's README for details.
+Why not `LD_PRELOAD`? lazer's endpoints live in managed .NET code that CoreCLR JIT-compiles. An `LD_PRELOAD` library could only reach it by hooking CoreCLR internals at unstable native offsets. The profiler API is CoreCLR's supported, environment-variable-activated injection point, the same idea done properly. It also works on Windows, which `LD_PRELOAD` can't. Startup hooks are disabled in lazer's runtimeconfig, so that route is closed. The launcher's documentation goes into more detail.
 
 lazer notes:
 
@@ -151,7 +153,7 @@ Chat bot commands (PM `Shrine` or use them in a channel): `!help`, `!roll`, `!st
 - `[beatmaps] rank_all = true` ranks every difficulty up to `rank_all_max_stars` (default 20.00, nomod, inclusive) whatever its official status: graveyard, WIP, pending, qualified and loved maps get leaderboards and pp in both clients, on the website and in lazer's default "has leaderboard" listing. Above the cap, maps keep their official status, so officially ranked maps stay ranked. Converts follow their original difficulty. The official status is kept separately, so turning `rank_all` off or changing the cap applies at the next start and takes the pp of those maps away again. Plays set before the switch on maps that weren't pp-eligible then aren't re-scored.
 - Relax, Autopilot, ScoreV2, Target, Cinema and non-allowlisted lazer mods are stored but unranked: they never appear on leaderboards or count towards statistics.
 - lazer's DT, NC, HT and DC count only at their default speed, as on osu!. `[beatmaps] rank_custom_rates = true` ranks them at any speed, with pp calculated at the played rate. Changing it re-scores stored custom-rate plays at the next start, in either direction. stable plays at a custom rate (below) follow the same rule.
-- stable plays at custom DT/NC/HT speeds, song-select practice rates or with Difficulty Adjust, as osu-stable-qol-patcher allows, are recorded when the submission carries a `lazer_mods` form field: lazer `APIMod` JSON such as `[{"acronym":"DT","settings":{"speed_change":1.18}},{"acronym":"DA","settings":{"overall_difficulty":6.6}}]`. Only the rate mod's `speed_change` (lazer's ranges: DT/NC above 1.0 up to 2.0, HT 0.5 up to below 1.0) and DA settings (lazer's extended limits: -10 to 11, mania OD -15 to 15) are taken from it, plus mania's Invert (`IN`) or Hold Off (`HO`), which stable has no bit for (mania plays only, one of the two, no settings); the other mods come from the score's bitmask, and a sent mod the bitmask lacks, a rate mod contradicting it or an out-of-range value refuses the play. A practice rate without DT/HT stores the play as DT/HT. pp is calculated at the played rate and DA values with stable's scoring, DA, IN and HO plays are unranked as in lazer (stored without pp), the website shows the settings and lazer replays play at the real rate. stable itself shows and replays these plays at its own DT/HT rate.
+- stable plays at custom DT/NC/HT speeds, song-select practice rates or with Difficulty Adjust, as the (separate, optional) osu-stable-qol-patcher allows, are recorded when the submission carries a `lazer_mods` form field: lazer `APIMod` JSON such as `[{"acronym":"DT","settings":{"speed_change":1.18}},{"acronym":"DA","settings":{"overall_difficulty":6.6}}]`. Only the rate mod's `speed_change` (lazer's ranges: DT/NC above 1.0 up to 2.0, HT 0.5 up to below 1.0) and DA settings (lazer's extended limits: -10 to 11, mania OD -15 to 15) are taken from it, plus mania's Invert (`IN`) or Hold Off (`HO`), which stable has no bit for (mania plays only, one of the two, no settings); the other mods come from the score's bitmask, and a sent mod the bitmask lacks, a rate mod contradicting it or an out-of-range value refuses the play. A practice rate without DT/HT stores the play as DT/HT. pp is calculated at the played rate and DA values with stable's scoring, DA, IN and HO plays are unranked as in lazer (stored without pp), the website shows the settings and lazer replays play at the real rate. stable itself shows and replays these plays at its own DT/HT rate.
 - pp weighting follows osu!: best play per map, ×0.95 per position over the top 100, plus the bonus for the number of ranked plays.
 
 ## Development

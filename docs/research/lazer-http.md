@@ -1,6 +1,6 @@
 # osu!lazer HTTP and notifications contract for Shrine
 
-Source checkout: `/home/user/gh/osu`; paths below are relative to `osu.Game/`. This is a client-side contract transcribed from the checked-out C# source, not a claim about every field osu-web may return. `{api}` means `EndpointConfiguration.APIUrl`; **all API targets below expand to `{api}/api/v2/<target>`**, unless explicitly labelled absolute/root. `{website}` is `WebsiteUrl` and is used for browser links, not implicitly for HTTP API calls. SignalR is a separate protocol.
+Source: [ppy/osu](https://github.com/ppy/osu) as of commit `8b7b8da` (November 2026); paths below are relative to `osu.Game/`. This is a client-side contract transcribed from the checked-out C# source, not a claim about every field osu-web may return. `{api}` means `EndpointConfiguration.APIUrl`; **all API targets below expand to `{api}/api/v2/<target>`**, unless explicitly labelled absolute/root. `{website}` is `WebsiteUrl` and is used for browser links, not implicitly for HTTP API calls. SignalR is a separate protocol.
 
 ## Reading the models: missing versus null
 

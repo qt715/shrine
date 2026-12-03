@@ -1,6 +1,6 @@
 # Self-hosting Shrine
 
-Shrine is one binary with an SQLite database in its data folder. Players connect with stable's `-devserver <domain>` and the lazer launcher. Both need valid HTTPS on these names:
+Shrine is one binary with an SQLite database in its data folder. Players connect with stable's `-devserver <domain>` (lazer needs an [experimental launcher](../README.md#osulazer) that isn't public yet). Clients need valid HTTPS on these names:
 
 `c.<domain>` `ce.<domain>` `c4.<domain>` `osu.<domain>` `a.<domain>` `b.<domain>`
 
@@ -46,7 +46,7 @@ sudo -u shrine SHRINE_PASSWORD='choose-a-password' shrine user add YourName you@
 sudo -u shrine shrine user role YourName owner
 ```
 
-Done: `https://osu.example.com` shows the website. Players start stable with `osu!.exe -devserver example.com` and lazer with `lazer-server https://osu.example.com`.
+Done: `https://osu.example.com` shows the website. Players start stable with `osu!.exe -devserver example.com`.
 
 ## Cloudflare Tunnel
 
@@ -93,5 +93,8 @@ Tailscale has no wildcard names, so Shrine keeps its own CA and every player imp
 | Update | download the new release as in step 2, then `systemctl restart shrine` |
 | Backup | `sqlite3 /var/lib/shrine/data/shrine.db ".backup /root/shrine.db"`, plus `data/replays` and `data/avatars` |
 | Settings | edit `/var/lib/shrine/shrine.toml`, then `systemctl restart shrine` |
+| Close sign-ups | `allow_registration = false` under `[server]`; then create accounts with `shrine user add` |
+
+Abuse limits are built in: each address gets 8 failed logins per account and 40 overall per 15 minutes (website and both clients), and 5 new accounts per hour. Password checks run at most two at a time, so login floods can't exhaust memory.
 
 `behind_proxy = true` (set by `--behind-proxy`) makes Shrine link to `https://` and take the player's IP from the last `X-Forwarded-For` entry. Only use it with a proxy in front: the port must not be reachable directly. Other architectures: build with `cargo build --release` (Rust 1.100) and copy `target/release/shrine`.

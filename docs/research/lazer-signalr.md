@@ -1,6 +1,6 @@
 # Shrine: osu!lazer SignalR and multiplayer HTTP contract
 
-This is a source transcription of the read-only checkout at /home/user/gh/osu, not an implementation or a claim of a successful live connection. All local citations are relative to that checkout. External citations pin the exact package tags. No game build or runtime test was performed.
+This is a source transcription of [ppy/osu](https://github.com/ppy/osu) as of commit `8b7b8da` (November 2026), not an implementation or a claim of a successful live connection. All local citations are relative to that checkout. External citations pin the exact package tags. No game build or runtime test was performed.
 
 ## 1. Connection and framing
 
