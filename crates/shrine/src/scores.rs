@@ -1,7 +1,7 @@
 //! Score storage, submission bookkeeping and leaderboards shared by both clients.
 
 use anyhow::Result;
-use sqlx::{AssertSqlSafe, FromRow, SqlitePool};
+use sqlx::{AssertSqlSafe, FromRow, Row, SqlitePool, sqlite::SqliteRow};
 
 use crate::beatmaps::Beatmap;
 use crate::online::{ModeStats, now};
@@ -11,7 +11,7 @@ use crate::state::AppState;
 pub const STABLE: &str = "stable";
 pub const LAZER: &str = "lazer";
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone)]
 #[allow(dead_code, reason = "mirrors the scores table")]
 pub struct ScoreRow {
     pub id: i64,
@@ -46,6 +46,102 @@ pub struct ScoreRow {
     pub username: String,
     pub country: String,
 }
+
+impl<'r> FromRow<'r, SqliteRow> for ScoreRow {
+    fn from_row(row: &'r SqliteRow) -> std::result::Result<Self, sqlx::Error> {
+        // Positional reads match `SELECT s.*, u.username, u.country` and avoid 31 column-name
+        // HashMap lookups per decoded row.
+        Ok(Self {
+            id: row.try_get(0)?,
+            user_id: row.try_get(1)?,
+            beatmap_id: row.try_get(2)?,
+            beatmap_md5: row.try_get(3)?,
+            mode: row.try_get(4)?,
+            client: row.try_get(5)?,
+            score: row.try_get(6)?,
+            max_combo: row.try_get(7)?,
+            n300: row.try_get(8)?,
+            n100: row.try_get(9)?,
+            n50: row.try_get(10)?,
+            ngeki: row.try_get(11)?,
+            nkatu: row.try_get(12)?,
+            nmiss: row.try_get(13)?,
+            mods: row.try_get(14)?,
+            mods_json: row.try_get(15)?,
+            statistics_json: row.try_get(16)?,
+            max_statistics_json: row.try_get(17)?,
+            accuracy: row.try_get(18)?,
+            grade: row.try_get(19)?,
+            perfect: row.try_get(20)?,
+            passed: row.try_get(21)?,
+            pp: row.try_get(22)?,
+            has_replay: row.try_get(23)?,
+            unranked: row.try_get(24)?,
+            client_version: row.try_get(25)?,
+            created_at: row.try_get(26)?,
+            started_at: row.try_get(27)?,
+            checksum: row.try_get(28)?,
+            username: row.try_get(29)?,
+            country: row.try_get(30)?,
+        })
+    }
+}
+
+/// Narrow projection of a score for stable's `getscores` wire format (avoids decoding unused
+/// text/JSON columns on every leaderboard row).
+#[derive(Debug, Clone)]
+pub struct StableScoreRow {
+    pub id: i64,
+    pub username: String,
+    pub score: i64,
+    pub max_combo: i64,
+    pub n50: i64,
+    pub n100: i64,
+    pub n300: i64,
+    pub nmiss: i64,
+    pub nkatu: i64,
+    pub ngeki: i64,
+    pub perfect: bool,
+    pub mods: i64,
+    pub user_id: i64,
+    pub created_at: i64,
+    pub has_replay: bool,
+}
+
+impl<'r> FromRow<'r, SqliteRow> for StableScoreRow {
+    fn from_row(row: &'r SqliteRow) -> std::result::Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get(0)?,
+            username: row.try_get(1)?,
+            score: row.try_get(2)?,
+            max_combo: row.try_get(3)?,
+            n50: row.try_get(4)?,
+            n100: row.try_get(5)?,
+            n300: row.try_get(6)?,
+            nmiss: row.try_get(7)?,
+            nkatu: row.try_get(8)?,
+            ngeki: row.try_get(9)?,
+            perfect: row.try_get(10)?,
+            mods: row.try_get(11)?,
+            user_id: row.try_get(12)?,
+            created_at: row.try_get(13)?,
+            has_replay: row.try_get(14)?,
+        })
+    }
+}
+
+struct StablePersonalBestRow {
+    score: StableScoreRow,
+    pb_rank: i64,
+}
+
+impl<'r> FromRow<'r, SqliteRow> for StablePersonalBestRow {
+    fn from_row(row: &'r SqliteRow) -> std::result::Result<Self, sqlx::Error> {
+        Ok(Self { score: StableScoreRow::from_row(row)?, pb_rank: row.try_get(15)? })
+    }
+}
+
+const SELECT_STABLE: &str = "SELECT s.id, u.username, s.score, s.max_combo, s.n50, s.n100, s.n300, s.nmiss, s.nkatu, s.ngeki, s.perfect, s.mods, s.user_id, s.created_at, s.has_replay";
 
 const SELECT: &str = "SELECT s.*, u.username, u.country FROM scores s JOIN users u ON u.id = s.user_id";
 
@@ -106,7 +202,20 @@ fn scope_sql(scope: &Scope, alias: &str) -> (&'static str, Option<String>) {
 }
 
 /// Best score per user on a beatmap for one client family, ordered by score.
+#[cfg(test)]
 pub async fn leaderboard(db: &SqlitePool, md5: &str, mode: u8, client: &str, scope: &Scope, limit: i64) -> Result<Vec<ScoreRow>> {
+    let mut conn = db.acquire().await?;
+    leaderboard_conn(&mut conn, md5, mode, client, scope, limit).await
+}
+
+pub async fn leaderboard_conn(
+    conn: &mut sqlx::SqliteConnection,
+    md5: &str,
+    mode: u8,
+    client: &str,
+    scope: &Scope,
+    limit: i64,
+) -> Result<Vec<ScoreRow>> {
     if matches!(scope, Scope::Mods(_)) {
         let (filter, arg) = scope_sql(scope, "s");
         let sql = format!(
@@ -121,7 +230,7 @@ pub async fn leaderboard(db: &SqlitePool, md5: &str, mode: u8, client: &str, sco
         if let Some(a) = &arg {
             q = q.bind(a);
         }
-        return Ok(q.bind(limit).fetch_all(db).await?);
+        return Ok(q.bind(limit).fetch_all(&mut *conn).await?);
     }
     let (filter, arg) = scope_sql(scope, "b");
     let filter = filter.replace("?1x", "?");
@@ -141,19 +250,133 @@ pub async fn leaderboard(db: &SqlitePool, md5: &str, mode: u8, client: &str, sco
             q = q.bind(a);
         }
     }
-    Ok(q.bind(limit).fetch_all(db).await?)
+    Ok(q.bind(limit).fetch_all(&mut *conn).await?)
 }
 
-#[derive(FromRow)]
+/// Stable leaderboard + personal best on a single acquired connection using [`StableScoreRow`].
+pub async fn stable_getscores(
+    db: &SqlitePool,
+    md5: &str,
+    mode: u8,
+    scope: &Scope,
+    user_id: i64,
+    limit: i64,
+) -> Result<(Vec<StableScoreRow>, Option<(StableScoreRow, i64)>)> {
+    let mut conn = db.acquire().await?;
+    let rows = if matches!(scope, Scope::Mods(_)) {
+        let (filter, arg) = scope_sql(scope, "s");
+        let sql = format!(
+            "SELECT id, username, score, max_combo, n50, n100, n300, nmiss, nkatu, ngeki, perfect, mods, user_id, created_at, has_replay FROM (
+                {SELECT_STABLE}, ROW_NUMBER() OVER (PARTITION BY s.user_id ORDER BY s.score DESC, s.id) AS rn
+                FROM scores s JOIN users u ON u.id = s.user_id
+                WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = 'stable' AND s.passed = 1 AND s.unranked = 0 AND (u.privileges & 1) = 1{filter}
+             ) WHERE rn = 1 ORDER BY score DESC, id LIMIT ?"
+        );
+        let mut q = sqlx::query_as::<_, StableScoreRow>(AssertSqlSafe(sql)).bind(md5).bind(i64::from(mode));
+        if let Some(a) = &arg {
+            q = q.bind(a);
+        }
+        q.bind(limit).fetch_all(&mut *conn).await?
+    } else {
+        let (filter, arg) = scope_sql(scope, "b");
+        let filter = filter.replace("?1x", "?");
+        let sql = format!(
+            "{SELECT_STABLE}
+             FROM best_scores b
+             JOIN users u ON u.id = b.user_id
+             JOIN scores s ON s.id = b.score_id
+             WHERE b.beatmap_md5 = ? AND b.mode = ? AND b.client = 'stable' AND (u.privileges & 1) = 1{filter}
+             ORDER BY b.score DESC, b.score_id ASC
+             LIMIT ?"
+        );
+        let mut q = sqlx::query_as::<_, StableScoreRow>(AssertSqlSafe(sql)).bind(md5).bind(i64::from(mode));
+        if let Some(a) = &arg {
+            q = q.bind(a);
+            if matches!(scope, Scope::Friends(_)) {
+                q = q.bind(a);
+            }
+        }
+        q.bind(limit).fetch_all(&mut *conn).await?
+    };
+
+    let pb = if let Scope::Mods(m) = scope {
+        let sql = format!(
+            "{SELECT_STABLE} FROM scores s JOIN users u ON u.id = s.user_id
+             WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = 'stable' AND s.user_id = ? AND s.passed = 1 AND s.unranked = 0 AND s.mods = ?
+             ORDER BY s.score DESC, s.id LIMIT 1"
+        );
+        if let Some(best) = sqlx::query_as::<_, StableScoreRow>(AssertSqlSafe(sql))
+            .bind(md5)
+            .bind(i64::from(mode))
+            .bind(user_id)
+            .bind(i64::from(*m))
+            .fetch_optional(&mut *conn)
+            .await?
+        {
+            let (rank,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(DISTINCT s.user_id) + 1 FROM scores s JOIN users u ON u.id = s.user_id
+                 WHERE s.beatmap_md5 = ? AND s.mode = ? AND s.client = 'stable' AND s.passed = 1 AND s.unranked = 0 AND (u.privileges & 1) = 1
+                   AND s.user_id != ? AND s.score > ? AND s.mods = ?",
+            )
+            .bind(md5)
+            .bind(i64::from(mode))
+            .bind(user_id)
+            .bind(best.score)
+            .bind(i64::from(*m))
+            .fetch_one(&mut *conn)
+            .await?;
+            Some((best, rank))
+        } else {
+            None
+        }
+    } else {
+        let sql = format!(
+            "{SELECT_STABLE},
+                (SELECT COUNT(*) + 1 FROM best_scores r JOIN users ru ON ru.id = r.user_id
+                 WHERE r.beatmap_md5 = b.beatmap_md5 AND r.mode = b.mode AND r.client = b.client
+                   AND (ru.privileges & 1) = 1 AND r.user_id != b.user_id AND r.score > b.score) AS pb_rank
+             FROM best_scores b
+             JOIN scores s ON s.id = b.score_id
+             JOIN users u ON u.id = b.user_id
+             WHERE b.beatmap_md5 = ? AND b.mode = ? AND b.client = 'stable' AND b.user_id = ?"
+        );
+        sqlx::query_as::<_, StablePersonalBestRow>(AssertSqlSafe(sql))
+            .bind(md5)
+            .bind(i64::from(mode))
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .map(|r| (r.score, r.pb_rank))
+    };
+    Ok((rows, pb))
+}
+
 struct PersonalBestRow {
-    #[sqlx(flatten)]
     score: ScoreRow,
     pb_rank: i64,
+}
+
+impl<'r> FromRow<'r, SqliteRow> for PersonalBestRow {
+    fn from_row(row: &'r SqliteRow) -> std::result::Result<Self, sqlx::Error> {
+        Ok(Self { score: ScoreRow::from_row(row)?, pb_rank: row.try_get(31)? })
+    }
 }
 
 /// A user's best score on a map and its leaderboard position.
 pub async fn personal_best(
     db: &SqlitePool,
+    md5: &str,
+    mode: u8,
+    client: &str,
+    user_id: i64,
+    mods: Option<u32>,
+) -> Result<Option<(ScoreRow, i64)>> {
+    let mut conn = db.acquire().await?;
+    personal_best_conn(&mut conn, md5, mode, client, user_id, mods).await
+}
+
+pub async fn personal_best_conn(
+    conn: &mut sqlx::SqliteConnection,
     md5: &str,
     mode: u8,
     client: &str,
@@ -175,7 +398,7 @@ pub async fn personal_best(
         .bind(i64::from(mode))
         .bind(client)
         .bind(user_id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *conn)
         .await?;
         return Ok(row.map(|r| (r.score, r.pb_rank)));
     }
@@ -190,7 +413,7 @@ pub async fn personal_best(
         .bind(client)
         .bind(user_id)
         .bind(i64::from(m))
-        .fetch_optional(db)
+        .fetch_optional(&mut *conn)
         .await?
     else {
         return Ok(None);
@@ -206,7 +429,7 @@ pub async fn personal_best(
     .bind(user_id)
     .bind(best.score)
     .bind(i64::from(m))
-    .fetch_one(db)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(Some((best, rank)))
 }

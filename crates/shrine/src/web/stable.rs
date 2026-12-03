@@ -69,8 +69,9 @@ fn text(s: String) -> Response {
     ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], s).into_response()
 }
 
-fn score_line(s: &scores::ScoreRow, rank: i64) -> String {
-    format!(
+fn write_score_line(out: &mut String, s: &scores::StableScoreRow, rank: i64) {
+    let _ = write!(
+        out,
         "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         s.id,
         s.username,
@@ -88,7 +89,7 @@ fn score_line(s: &scores::ScoreRow, rank: i64) -> String {
         rank,
         s.created_at,
         u8::from(s.has_replay)
-    )
+    );
 }
 
 async fn getscores(State(app): State<AppState>, Query(q): Params) -> Response {
@@ -125,23 +126,33 @@ async fn getscores(State(app): State<AppState>, Query(q): Params) -> Response {
         4 => Scope::Country(user.country.clone()),
         _ => Scope::Global,
     };
-    let rows = match scores::leaderboard(&app.db, &map.md5, mode, STABLE, &scope, 50).await {
-        Ok(rows) => rows,
+    let (rows, pb) = match scores::stable_getscores(&app.db, &map.md5, mode, &scope, user.id, 50).await {
+        Ok(res) => res,
         Err(e) => {
             tracing::error!("leaderboard query failed: {e:#}");
             return text(format!("{}|false", map.stable_status()));
         }
     };
-    let pb_mods = matches!(scope, Scope::Mods(_)).then_some(selected_mods);
-    let pb = scores::personal_best(&app.db, &map.md5, mode, STABLE, user.id, pb_mods).await.ok().flatten();
 
-    let mut out = format!("{}|false|{}|{}|{}|0|\n0\n{}\n10.0\n", map.stable_status(), map.id, map.set_id, rows.len(), map.full_name());
+    let mut out = String::with_capacity(256 + rows.len() * 80);
+    let _ = write!(
+        out,
+        "{}|false|{}|{}|{}|0|\n0\n{} - {} [{}]\n10.0\n",
+        map.stable_status(),
+        map.id,
+        map.set_id,
+        rows.len(),
+        map.artist,
+        map.title,
+        map.version
+    );
     if let Some((score, rank)) = &pb {
-        out.push_str(&score_line(score, *rank));
+        write_score_line(&mut out, score, *rank);
     }
     out.push('\n');
     for (i, row) in rows.iter().enumerate() {
-        let _ = writeln!(out, "{}", score_line(row, i as i64 + 1));
+        write_score_line(&mut out, row, i as i64 + 1);
+        out.push('\n');
     }
     text(out)
 }

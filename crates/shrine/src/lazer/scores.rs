@@ -69,12 +69,19 @@ pub async fn leaderboard(
         _ => Scope::Global,
     };
     let limit = get("limit").and_then(|l| l.parse().ok()).unwrap_or(50).clamp(1, 100);
-    let rows = match scores::leaderboard(&app.db, &map.md5, mode, LAZER, &scope, limit).await {
-        Ok(r) => r,
-        Err(e) => return internal(e),
-    };
     let pb_mods = if let Scope::Mods(m) = scope { Some(m) } else { None };
-    let pb = scores::personal_best(&app.db, &map.md5, mode, LAZER, me.id, pb_mods).await.ok().flatten();
+    let (rows, pb) = {
+        let mut conn = match app.db.acquire().await {
+            Ok(c) => c,
+            Err(e) => return internal(e.into()),
+        };
+        let rows = match scores::leaderboard_conn(&mut conn, &map.md5, mode, LAZER, &scope, limit).await {
+            Ok(r) => r,
+            Err(e) => return internal(e),
+        };
+        let pb = scores::personal_best_conn(&mut conn, &map.md5, mode, LAZER, me.id, pb_mods).await.ok().flatten();
+        (rows, pb)
+    };
     let base = crate::web::base_url(&app.config);
     #[derive(serde::Serialize)]
     struct UserScore<'a> {

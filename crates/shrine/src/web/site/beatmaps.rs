@@ -205,8 +205,9 @@ fn stat(label: &str, value: impl std::fmt::Display) -> Markup {
 
 async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>, Query(q): Query<DetailQuery>) -> PageResult {
     let set = app.beatmaps.set_json_arc(id).await?.ok_or(SiteError::NotFound)?;
+    let mut conn = app.db.acquire().await?;
     let maps: Vec<Beatmap> =
-        sqlx::query_as("SELECT * FROM beatmaps WHERE set_id=? ORDER BY stars DESC, id").bind(id).fetch_all(&app.db).await?;
+        sqlx::query_as("SELECT * FROM beatmaps WHERE set_id=? ORDER BY stars DESC, id").bind(id).fetch_all(&mut *conn).await?;
     let mode = requested_mode(q.mode.as_deref())?;
     let selected = if let Some(b) = q.b {
         maps.iter().find(|m| m.id == b).ok_or(SiteError::NotFound)?
@@ -222,20 +223,20 @@ async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>
     )
     .bind(&selected.md5)
     .bind(mode)
-    .fetch_one(&app.db)
+    .fetch_one(&mut *conn)
     .await?;
     let client = q.client.as_deref().unwrap_or(if has_stable { scores::STABLE } else { scores::LAZER });
     if !matches!(client, scores::STABLE | scores::LAZER) {
         return Err(SiteError::BadRequest("Unknown score client.".into()));
     }
     let rows = if selected.has_leaderboard() {
-        scores::leaderboard(&app.db, &selected.md5, mode as u8, client, &scores::Scope::Global, 50).await?
+        scores::leaderboard_conn(&mut conn, &selected.md5, mode as u8, client, &scores::Scope::Global, 50).await?
     } else {
         Vec::new()
     };
     let personal = if selected.has_leaderboard() {
         if let Some(session) = &viewer.0 {
-            scores::personal_best(&app.db, &selected.md5, mode as u8, client, session.user.id, None).await?
+            scores::personal_best_conn(&mut conn, &selected.md5, mode as u8, client, session.user.id, None).await?
         } else {
             None
         }
@@ -245,8 +246,9 @@ async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>
     let (plays, passes): (i64, i64) = sqlx::query_as("SELECT COUNT(*), COALESCE(SUM(passed),0) FROM scores WHERE beatmap_md5=? AND mode=?")
         .bind(&selected.md5)
         .bind(mode)
-        .fetch_one(&app.db)
+        .fetch_one(&mut *conn)
         .await?;
+    drop(conn);
     let json = set["beatmaps"].as_array().and_then(|maps| maps.iter().find(|b| b["id"].as_i64() == Some(selected.id)));
     Ok(layout(
         &app,
