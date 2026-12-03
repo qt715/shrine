@@ -77,18 +77,60 @@ pub async fn by_name(db: &SqlitePool, name: &str) -> Result<Option<User>> {
 }
 
 /// Validation shared by in-game registration and the CLI.
+///
+/// Any letter, number, punctuation mark or symbol that osu!lazer's bundled fonts draw is allowed
+/// (`username_chars.rs`); stable draws text with system fonts, which cover at least as much.
+/// Emoji aren't: lazer has no glyphs for them and would show boxes. The only combining marks are
+/// Thai vowels and tones, at most two on a letter, so marks can't be stacked into a tall smear.
 pub fn validate_username(name: &str) -> Result<(), &'static str> {
     let len = name.chars().count();
     if !(2..=15).contains(&len) {
         return Err("Username must be 2-15 characters long.");
     }
-    if !name.chars().all(|c| c.is_ascii_alphanumeric() || " _-[]".contains(c)) {
-        return Err("Username may only contain letters, numbers, spaces, '_', '-', '[' and ']'.");
+    if let Some(bad) = name.chars().find(|&c| c != ' ' && !renderable(c)) {
+        return Err(if bad.is_whitespace() {
+            "Username may not contain tabs, line breaks or other special spaces."
+        } else {
+            "Username contains a character osu! can't display, such as an emoji."
+        });
+    }
+    let (mut marks, mut prev) = (0, ' ');
+    for c in name.chars() {
+        marks = if is_mark(c) { marks + 1 } else { 0 };
+        if marks > 2 || (marks == 1 && prev == ' ') {
+            return Err("Username has a vowel or tone mark without a letter to sit on.");
+        }
+        prev = c;
+    }
+    // safe_name trims and maps spaces to underscores, so these would look different on screen
+    // from the name the account is found and deduplicated by.
+    if name.starts_with(' ') || name.ends_with(' ') || name.contains("  ") {
+        return Err("Username may not start or end with a space or contain two in a row.");
     }
     if name.contains(' ') && name.contains('_') {
         return Err("Username may not contain both spaces and underscores.");
     }
     Ok(())
+}
+
+fn renderable(c: char) -> bool {
+    let c = c as u32;
+    crate::username_chars::RANGES
+        .binary_search_by(|&(lo, hi)| {
+            if hi < c {
+                std::cmp::Ordering::Less
+            } else if lo > c {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Thai vowel and tone marks: the only combining characters the generated set includes.
+fn is_mark(c: char) -> bool {
+    matches!(c, '\u{E31}' | '\u{E34}'..='\u{E3A}' | '\u{E47}'..='\u{E4E}')
 }
 
 pub fn validate_password(password: &str) -> Result<(), &'static str> {
@@ -245,6 +287,19 @@ impl AuthCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usernames_accept_what_lazer_can_draw() {
+        for ok in ["^-^", "owo~", "ω★♪", "ゆめ", "한글", "ภาษาไทย", "กี่คน", "Ünïcødé", "a b", "[x]_y", "!?.,"] {
+            assert_eq!(validate_username(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "😀hi", "e\u{301}e", "a\tb", "a\u{3000}b", " ab", "ab ", "a  b", "a b_c", "a", "sixteen chars xx",
+            "\u{E35}ab", "a \u{E35}b", "ก\u{E35}\u{E48}\u{E49}",
+        ] {
+            assert!(validate_username(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[tokio::test]
     async fn passwords_use_salted_argon2id_and_old_bcrypt_hashes_upgrade_on_login() {

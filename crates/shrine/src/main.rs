@@ -17,6 +17,7 @@ mod scoring;
 mod signalr;
 mod state;
 mod throttle;
+mod username_chars;
 mod users;
 mod web;
 
