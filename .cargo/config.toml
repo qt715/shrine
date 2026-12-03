@@ -1,0 +1,7 @@
+[env]
+# Compile options for the bundled SQLite (libsqlite3-sys reads LIBSQLITE3_FLAGS):
+# - DEFAULT_MEMSTATUS=0: memory statistics take a global mutex on every SQLite allocation, a
+#   fifth of the CPU on query-heavy pages. Shrine never reads them.
+# - no ENABLE_MEMORY_MANAGEMENT: it makes every connection share one page cache guarded by a
+#   mutex taken on each page fetch; Shrine never asks SQLite to release memory.
+LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_MEMORY_MANAGEMENT"

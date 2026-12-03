@@ -26,7 +26,9 @@ log = "0.4"
 lzma-rs = "0.3.0"
 maud = { version = "0.27.0", features = ["axum"] }
 md-5 = "0.11.0"
-mimalloc = { version = "0.1", default-features = false }
+# `override` sends the bundled SQLite's malloc/free to mimalloc too; glibc's arena locks were a
+# tenth of the CPU on query-heavy pages.
+mimalloc = { version = "0.1", default-features = false, features = ["override"] }
 parking_lot = "0.13.0"
 rand = "0.10.3"
 rcgen = { version = "0.14.10", features = ["x509-parser"] }
