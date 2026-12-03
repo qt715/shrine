@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Value, json};
 
 use crate::config::Config;
@@ -254,4 +255,211 @@ pub fn score(app: &AppState, s: &ScoreRow) -> Value {
         v["legacy_score_id"] = json!(s.id);
     }
     v
+}
+
+struct IsoTime(i64);
+
+impl Serialize for IsoTime {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let dt = chrono::DateTime::from_timestamp(self.0, 0).unwrap_or_default();
+        serializer.collect_str(&dt.format("%Y-%m-%dT%H:%M:%SZ"))
+    }
+}
+
+struct AvatarUrl<'a> {
+    base: &'a str,
+    id: i64,
+    version: u64,
+}
+
+impl Serialize for AvatarUrl<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{}/a/{}?{}", self.base, self.id, self.version))
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct CompactUserJson<'a> {
+    id: i64,
+    username: &'a str,
+    country_code: &'a str,
+    avatar_url: AvatarUrl<'a>,
+    is_online: bool,
+    is_bot: bool,
+    is_supporter: bool,
+    default_group: &'static str,
+}
+
+struct ScoreMods<'a> {
+    stable: bool,
+    bits: u32,
+    mods_json: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+struct Acronym<'a> {
+    acronym: &'a str,
+}
+
+impl Serialize for ScoreMods<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(raw) = self.mods_json
+            && let Ok(Value::Array(mut list)) = serde_json::from_str::<Value>(raw)
+        {
+            if self.stable && !list.iter().any(|m| m["acronym"] == "CL") {
+                list.push(json!({ "acronym": "CL" }));
+            }
+            return list.serialize(serializer);
+        }
+        let mods = rosu_mods::GameModsIntermode::from_bits(self.bits);
+        let mut seq = serializer.serialize_seq(None)?;
+        let mut has_cl = false;
+        for m in mods.iter() {
+            let acronym = m.acronym();
+            let a = acronym.as_str();
+            if a == "CL" {
+                has_cl = true;
+            }
+            seq.serialize_element(&Acronym { acronym: a })?;
+        }
+        if self.stable && !has_cl {
+            seq.serialize_element(&Acronym { acronym: "CL" })?;
+        }
+        seq.end()
+    }
+}
+
+struct ScoreStats<'a> {
+    row: &'a ScoreRow,
+}
+
+impl Serialize for ScoreStats<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(raw) = self.row.statistics_json.as_deref()
+            && let Ok(val) = serde_json::from_str::<Value>(raw)
+        {
+            return val.serialize(serializer);
+        }
+        let s = self.row;
+        let mut map = serializer.serialize_map(None)?;
+        let mut put = |k: &'static str, v: i64| -> Result<(), S::Error> {
+            if v > 0 {
+                map.serialize_entry(k, &v)?;
+            }
+            Ok(())
+        };
+        match s.mode {
+            1 => {
+                put("great", s.n300)?;
+                put("ok", s.n100)?;
+                put("miss", s.nmiss)?;
+            }
+            2 => {
+                put("great", s.n300)?;
+                put("large_tick_hit", s.n100)?;
+                put("small_tick_hit", s.n50)?;
+                put("small_tick_miss", s.nkatu)?;
+                put("miss", s.nmiss)?;
+            }
+            3 => {
+                put("perfect", s.ngeki)?;
+                put("great", s.n300)?;
+                put("good", s.nkatu)?;
+                put("ok", s.n100)?;
+                put("meh", s.n50)?;
+                put("miss", s.nmiss)?;
+            }
+            _ => {
+                put("great", s.n300)?;
+                put("ok", s.n100)?;
+                put("meh", s.n50)?;
+                put("miss", s.nmiss)?;
+            }
+        }
+        map.end()
+    }
+}
+
+struct MaxStats<'a>(Option<&'a str>);
+
+impl Serialize for MaxStats<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(raw) = self.0
+            && let Ok(val) = serde_json::from_str::<Value>(raw)
+        {
+            return val.serialize(serializer);
+        }
+        serializer.serialize_map(Some(0))?.end()
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct ScoreJson<'a> {
+    id: i64,
+    user_id: i64,
+    user: CompactUserJson<'a>,
+    beatmap_id: i64,
+    ruleset_id: i64,
+    total_score: i64,
+    total_score_without_mods: i64,
+    accuracy: f64,
+    max_combo: i64,
+    rank: &'a str,
+    passed: bool,
+    mods: ScoreMods<'a>,
+    statistics: ScoreStats<'a>,
+    maximum_statistics: MaxStats<'a>,
+    ended_at: IsoTime,
+    pp: Option<f64>,
+    has_replay: bool,
+    ranked: bool,
+    preserve: bool,
+    processed: bool,
+    pauses: [(); 0],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at: Option<IsoTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_total_score: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_score_id: Option<i64>,
+}
+
+/// Zero-`Value` serializer for SoloScoreInfo, avoiding intermediate `serde_json::Map` allocations.
+pub fn score_json<'a>(app: &AppState, base_url: &'a str, s: &'a ScoreRow) -> ScoreJson<'a> {
+    let is_lazer = s.client == crate::scores::LAZER;
+    ScoreJson {
+        id: s.id,
+        user_id: s.user_id,
+        user: CompactUserJson {
+            id: s.user_id,
+            username: &s.username,
+            country_code: &s.country,
+            avatar_url: AvatarUrl { base: base_url, id: s.user_id, version: app.avatar_version(s.user_id) },
+            is_online: app.online.is_online(s.user_id as i32),
+            is_bot: s.user_id == i64::from(crate::users::BOT_ID),
+            is_supporter: true,
+            default_group: "default",
+        },
+        beatmap_id: s.beatmap_id,
+        ruleset_id: s.mode,
+        total_score: s.score,
+        total_score_without_mods: s.score,
+        accuracy: s.accuracy,
+        max_combo: s.max_combo,
+        rank: &s.grade,
+        passed: s.passed,
+        mods: ScoreMods { stable: !is_lazer, bits: s.mods as u32, mods_json: s.mods_json.as_deref() },
+        statistics: ScoreStats { row: s },
+        maximum_statistics: MaxStats(s.max_statistics_json.as_deref()),
+        ended_at: IsoTime(s.created_at),
+        pp: (s.pp > 0.0).then_some(s.pp),
+        has_replay: s.has_replay,
+        ranked: !s.unranked,
+        preserve: true,
+        processed: true,
+        pauses: [],
+        started_at: s.started_at.map(IsoTime),
+        legacy_total_score: (!is_lazer).then_some(s.score),
+        legacy_score_id: (!is_lazer).then_some(s.id),
+    }
 }

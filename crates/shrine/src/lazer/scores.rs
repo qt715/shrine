@@ -75,12 +75,24 @@ pub async fn leaderboard(
     };
     let pb_mods = if let Scope::Mods(m) = scope { Some(m) } else { None };
     let pb = scores::personal_best(&app.db, &map.md5, mode, LAZER, me.id, pb_mods).await.ok().flatten();
-    let scores: Vec<Value> = rows.iter().map(|r| j::score(&app, r)).collect();
-    Json(json!({
-        "score_count": scores.len(),
-        "scores": scores,
-        "user_score": pb.map(|(s, pos)| json!({"position": pos, "score": j::score(&app, &s)})),
-    }))
+    let base = crate::web::base_url(&app.config);
+    #[derive(serde::Serialize)]
+    struct UserScore<'a> {
+        position: i64,
+        score: j::ScoreJson<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct Leaderboard<'a> {
+        score_count: usize,
+        scores: Vec<j::ScoreJson<'a>>,
+        user_score: Option<UserScore<'a>>,
+    }
+    let scores: Vec<_> = rows.iter().map(|r| j::score_json(&app, &base, r)).collect();
+    Json(Leaderboard {
+        score_count: scores.len(),
+        scores,
+        user_score: pb.as_ref().map(|(s, pos)| UserScore { position: *pos, score: j::score_json(&app, &base, s) }),
+    })
     .into_response()
 }
 
