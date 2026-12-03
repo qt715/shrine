@@ -290,12 +290,24 @@ mod tests {
 
     #[test]
     fn usernames_accept_what_lazer_can_draw() {
-        for ok in ["^-^", "owo~", "ω★♪", "ゆめ", "한글", "ภาษาไทย", "กี่คน", "Ünïcødé", "a b", "[x]_y", "!?.,"] {
+        for ok in ["^-^", "owo~", "ω★♪", "ゆめ", "한글", "ภาษาไทย", "กี่คน", "Ünïcødé", "a b", "[x]_y", "!?.,"]
+        {
             assert_eq!(validate_username(ok), Ok(()), "{ok}");
         }
         for bad in [
-            "😀hi", "e\u{301}e", "a\tb", "a\u{3000}b", " ab", "ab ", "a  b", "a b_c", "a", "sixteen chars xx",
-            "\u{E35}ab", "a \u{E35}b", "ก\u{E35}\u{E48}\u{E49}",
+            "😀hi",
+            "e\u{301}e",
+            "a\tb",
+            "a\u{3000}b",
+            " ab",
+            "ab ",
+            "a  b",
+            "a b_c",
+            "a",
+            "sixteen chars xx",
+            "\u{E35}ab",
+            "a \u{E35}b",
+            "ก\u{E35}\u{E48}\u{E49}",
         ] {
             assert!(validate_username(bad).is_err(), "{bad:?}");
         }

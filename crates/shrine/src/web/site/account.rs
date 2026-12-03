@@ -120,7 +120,14 @@ pub fn router() -> Router<AppState> {
         .route("/logout", post(logout))
         .route("/home/password", get(forgot))
         .route("/account", get(settings))
-        .route("/account/avatar", post(avatar).layer(DefaultBodyLimit::max(2 * 1024 * 1024 + 16384)))
+        .route(
+            "/account/avatar",
+            post(|app: State<AppState>, auth: Auth, form: Multipart| upload(app, auth, form, images::Kind::Avatar)).layer(upload_limit()),
+        )
+        .route(
+            "/account/banner",
+            post(|app: State<AppState>, auth: Auth, form: Multipart| upload(app, auth, form, images::Kind::Banner)).layer(upload_limit()),
+        )
         .route("/account/{section}", post(update))
 }
 
@@ -373,7 +380,8 @@ fn valid_country(input: &str) -> Result<&'static str, SiteError> {
     if input.trim().is_empty() || input.trim().eq_ignore_ascii_case("XX") {
         return Ok("XX");
     }
-    if code == "XX" || country::is_known(code) { Ok(code) } else { Err(SiteError::BadRequest("Choose a known country.".into())) }
+    country::lookup(input)
+        .ok_or_else(|| SiteError::BadRequest("Unknown country. Type a two-letter code such as JP, or the country's name.".into()))
 }
 
 #[derive(Default, Deserialize)]

@@ -44,8 +44,20 @@ pub fn router() -> Router<AppState> {
 }
 
 static STYLESHEET: LazyLock<String> = LazyLock::new(|| {
-    [include_str!("site.css"), home::CSS, users::CSS, rankings::CSS, beatmaps::CSS, scores::CSS, account::CSS, admin::CSS, rooms::CSS]
-        .concat()
+    let stars = fmt::star_css();
+    [
+        include_str!("site.css"),
+        home::CSS,
+        users::CSS,
+        rankings::CSS,
+        beatmaps::CSS,
+        scores::CSS,
+        account::CSS,
+        admin::CSS,
+        rooms::CSS,
+        &stars,
+    ]
+    .concat()
 });
 
 static SCRIPT: LazyLock<String> =

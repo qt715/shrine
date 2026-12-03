@@ -260,13 +260,26 @@ async fn profile_scores(conn: &mut sqlx::SqliteConnection, id: i64, mode: Option
 fn weighted_pp(pp: f64, index: usize) -> f64 {
     pp * 0.95_f64.powi(index as i32)
 }
-fn score_section(title: &str, empty: &str, scores: &[ScoreRow], maps: &HashMap<String, Beatmap>, weighted: bool) -> Markup {
+fn score_section(
+    title: &str,
+    empty: &str,
+    scores: &[ScoreRow],
+    maps: &HashMap<String, Beatmap>,
+    weighted: bool,
+    show_mode: bool,
+) -> Markup {
     html! { section.card { h2 { (title) }
         @if scores.is_empty() { p.empty-state { (empty) } }
         @else { div.score-list { @for (i, score) in scores.iter().enumerate() { (score_row(score, maps, weighted.then(|| weighted_pp(score.pp, i)), false, show_mode)) } } }
     } }
 }
-pub(super) fn score_row(score: &ScoreRow, maps: &HashMap<String, Beatmap>, weighted: Option<f64>, show_player: bool) -> Markup {
+pub(super) fn score_row(
+    score: &ScoreRow,
+    maps: &HashMap<String, Beatmap>,
+    weighted: Option<f64>,
+    show_player: bool,
+    show_mode: bool,
+) -> Markup {
     html! { article.profile-score {
         div { (fmt::grade(&score.grade, score.passed)) }
         div {
