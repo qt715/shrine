@@ -298,15 +298,14 @@ pub fn acronyms(bits: u32) -> Vec<String> {
     GameModsIntermode::from_bits(bits).iter().map(|m| m.acronym().as_str().to_owned()).collect()
 }
 
-pub fn calculate(path: &Path, input: &PpInput) -> Result<PpResult> {
-    let map = PpMap::from_path(path)?;
+pub fn calculate_from_map(map: &PpMap, input: &PpInput) -> PpResult {
     let mode = match input.mode {
         1 => rosu_pp::model::mode::GameMode::Taiko,
         2 => rosu_pp::model::mode::GameMode::Catch,
         3 => rosu_pp::model::mode::GameMode::Mania,
         _ => rosu_pp::model::mode::GameMode::Osu,
     };
-    let mut perf = Performance::new(&map).mode_or_ignore(mode);
+    let mut perf = Performance::new(map).mode_or_ignore(mode);
     match input.lazer_mods {
         Some(list) => {
             let (mods, s) = lazer_mods(list);
@@ -342,7 +341,7 @@ pub fn calculate(path: &Path, input: &PpInput) -> Result<PpResult> {
     }
     let attrs = perf.calculate();
     let pp = if attrs.pp().is_finite() { attrs.pp() } else { 0.0 };
-    Ok(PpResult { pp })
+    PpResult { pp }
 }
 
 /// pp for an FC at several accuracies, used by the chat bot.
@@ -380,6 +379,12 @@ pub async fn recalculate_all(db: &SqlitePool, config: &BeatmapConfig) -> Result<
 /// Recomputes the derived statistics (pp, accuracy, ranked score, grades,
 /// max combo) of one user in one mode from their scores.
 pub async fn recalculate_stats(db: &SqlitePool, config: &BeatmapConfig, user_id: i64, mode: i64) -> Result<()> {
+    let mut conn = db.acquire().await?;
+    recalculate_stats_conn(&mut conn, config, user_id, mode).await
+}
+
+/// Same as [`recalculate_stats`], running on an existing connection or transaction.
+pub async fn recalculate_stats_conn(conn: &mut sqlx::SqliteConnection, config: &BeatmapConfig, user_id: i64, mode: i64) -> Result<()> {
     // Best pp per beatmap across both clients; unranked mods are stored with pp = 0.
     // The map must still award pp now (the same rule as `Beatmap::awards_pp`):
     // turning `rank_all` or `pp_for_loved` off, or a map losing its status, takes
@@ -395,7 +400,7 @@ pub async fn recalculate_stats(db: &SqlitePool, config: &BeatmapConfig, user_id:
     .bind(user_id)
     .bind(mode)
     .bind(config.pp_for_loved)
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
     let weighted_pp: f64 = top.iter().take(100).enumerate().map(|(i, (pp, _))| pp * 0.95f64.powi(i as i32)).sum();
     let bonus = 416.6667 * (1.0 - 0.9994f64.powi(top.len() as i32));
@@ -423,7 +428,7 @@ pub async fn recalculate_stats(db: &SqlitePool, config: &BeatmapConfig, user_id:
     )
     .bind(user_id)
     .bind(mode)
-    .fetch_one(db)
+    .fetch_one(&mut *conn)
     .await?;
 
     sqlx::query(
@@ -441,9 +446,44 @@ pub async fn recalculate_stats(db: &SqlitePool, config: &BeatmapConfig, user_id:
     .bind(count_a)
     .bind(user_id)
     .bind(mode)
-    .execute(db)
+    .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+pub async fn load_mode_stats(db: &SqlitePool, user_id: i64, mode: i64) -> Result<ModeStats> {
+    let row: Option<StatsRow> = sqlx::query_as(
+        "SELECT s.*,
+                CASE WHEN s.pp > 0 THEN (
+                    SELECT COUNT(*) + 1 FROM user_stats o JOIN users u ON u.id = o.user_id
+                    WHERE o.mode = s.mode AND o.pp > s.pp AND (u.privileges & 1) = 1
+                ) ELSE 0 END AS rank
+         FROM user_stats s WHERE s.user_id = ? AND s.mode = ?",
+    )
+    .bind(user_id)
+    .bind(mode)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map_or_else(ModeStats::default, stats_from_row))
+}
+
+fn stats_from_row(row: StatsRow) -> ModeStats {
+    ModeStats {
+        ranked_score: row.ranked_score,
+        total_score: row.total_score,
+        playcount: row.playcount,
+        playtime: row.playtime,
+        total_hits: row.total_hits,
+        max_combo: row.max_combo,
+        accuracy: row.accuracy,
+        pp: row.pp,
+        rank: row.rank,
+        count_xh: row.count_xh,
+        count_x: row.count_x,
+        count_sh: row.count_sh,
+        count_s: row.count_s,
+        count_a: row.count_a,
+    }
 }
 
 pub async fn load_stats(db: &SqlitePool, user_id: i64) -> Result<[ModeStats; 4]> {
@@ -461,22 +501,7 @@ pub async fn load_stats(db: &SqlitePool, user_id: i64) -> Result<[ModeStats; 4]>
     .await?;
     for row in rows {
         let Some(slot) = out.get_mut(row.mode as usize) else { continue };
-        *slot = ModeStats {
-            ranked_score: row.ranked_score,
-            total_score: row.total_score,
-            playcount: row.playcount,
-            playtime: row.playtime,
-            total_hits: row.total_hits,
-            max_combo: row.max_combo,
-            accuracy: row.accuracy,
-            pp: row.pp,
-            rank: row.rank,
-            count_xh: row.count_xh,
-            count_x: row.count_x,
-            count_sh: row.count_sh,
-            count_s: row.count_s,
-            count_a: row.count_a,
-        };
+        *slot = stats_from_row(row);
     }
     Ok(out)
 }

@@ -258,7 +258,7 @@ async fn submit_score_inner(app: &AppState, form: &FormFields) -> anyhow::Result
         started_at: None,
         playtime,
     };
-    let result = scores::submit(app, &map, new, replay.map(|b| b.as_ref())).await?;
+    let result = scores::submit(app, &map, new, replay.map(|b| b.as_ref()), true).await?;
     tracing::info!(user = %user.username, map = map.id, score = s.score, pp = result.pp, passed = s.passed, "stable score submitted");
     if !s.passed {
         return Ok("error: no".into());

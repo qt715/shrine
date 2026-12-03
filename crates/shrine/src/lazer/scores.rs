@@ -184,7 +184,7 @@ async fn submit_inner(app: &AppState, user: &BearerUser, beatmap_id: i64, token:
         started_at: Some(created_at),
         playtime: if sub.passed { map.total_length } else { (crate::online::now() - created_at).clamp(0, map.total_length) },
     };
-    let result = scores::submit(app, &map, new, None).await?;
+    let result = scores::submit(app, &map, new, None, false).await?;
     sqlx::query("UPDATE score_tokens SET score_id = ? WHERE id = ?").bind(result.id).bind(token).execute(&app.db).await?;
     tracing::info!(user = %user.username, map = map.id, score = sub.total_score, pp = result.pp, passed = sub.passed, "lazer score submitted");
 

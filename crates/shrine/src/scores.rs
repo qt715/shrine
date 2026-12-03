@@ -255,11 +255,24 @@ struct Play {
     combo: u32,
 }
 
-/// pp of a play from its `.osu` file.
-async fn calculate_pp(path: std::path::PathBuf, play: Play) -> Result<f64> {
-    let input = move || {
-        scoring::calculate(
-            &path,
+/// pp of a play from a cached parsed `rosu_pp::Beatmap`, or parsing verified `.osu` bytes once
+/// on the same blocking task and caching the result.
+async fn calculate_pp(app: &AppState, map: &Beatmap, play: Play) -> Result<f64> {
+    let source = app.beatmaps.pp_map_or_bytes(map).await?;
+    let id = map.id;
+    let md5 = map.md5.clone();
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || -> Result<f64> {
+        let pp_map = match source {
+            Ok(cached) => cached,
+            Err(bytes) => {
+                let parsed = std::sync::Arc::new(rosu_pp::Beatmap::from_bytes(&bytes)?);
+                app.beatmaps.cache_pp_map(id, md5, parsed.clone());
+                parsed
+            }
+        };
+        Ok(scoring::calculate_from_map(
+            &pp_map,
             &scoring::PpInput {
                 mode: play.mode,
                 legacy_mods: play.legacy_mods,
@@ -271,8 +284,9 @@ async fn calculate_pp(path: std::path::PathBuf, play: Play) -> Result<f64> {
                 passed_objects: None,
             },
         )
-    };
-    Ok(tokio::task::spawn_blocking(input).await??.pp)
+        .pp)
+    })
+    .await?
 }
 
 /// Re-applies `rank_custom_rates` to stored custom-rate plays (lazer's, and stable's sent
@@ -314,11 +328,7 @@ pub async fn apply_custom_rate_rule(app: &AppState) -> Result<u64> {
                 };
                 // Unlike a new submission, a stored play is left as it is when pp can't be
                 // calculated: storing 0pp with the new flag would stop later starts retrying.
-                let pp = match app.beatmaps.osu_file(&map).await {
-                    Ok(path) => calculate_pp(path, play).await,
-                    Err(e) => Err(e),
-                };
-                match pp {
+                match calculate_pp(app, &map, play).await {
                     Ok(pp) => pp,
                     Err(e) => {
                         tracing::warn!(score = row.id, "can't calculate pp for custom-rate score, retrying at the next start: {e:#}");
@@ -335,7 +345,9 @@ pub async fn apply_custom_rate_rule(app: &AppState) -> Result<u64> {
 }
 
 /// Stores a score, its pp and replay, and updates statistics.
-pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option<&[u8]>) -> Result<Submitted> {
+/// When `need_charts` is false (lazer submissions), skips loading pre-submission stats and
+/// previous-best rank, and only computes the new leaderboard position if this score is a new PB.
+pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option<&[u8]>, need_charts: bool) -> Result<Submitted> {
     let mode = new.mode;
     let pp = if new.passed && !new.unranked && map.awards_pp(&app.config.beatmaps) {
         let play = Play {
@@ -347,8 +359,8 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
             hits: new.hits,
             combo: new.max_combo as u32,
         };
-        match app.beatmaps.osu_file(map).await {
-            Ok(path) => calculate_pp(path, play).await?,
+        match calculate_pp(app, map, play).await {
+            Ok(pp) => pp,
             Err(e) => {
                 tracing::warn!("no .osu for beatmap {}: {e:#}; storing score without pp", map.id);
                 0.0
@@ -358,10 +370,14 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
         0.0
     };
 
-    let stats_before = crate::scoring::load_stats(&app.db, new.user_id).await?[mode as usize].clone();
-    let previous_best = personal_best(&app.db, &map.md5, mode, new.client, new.user_id, None).await?;
+    let stats_before =
+        if need_charts { crate::scoring::load_mode_stats(&app.db, new.user_id, i64::from(mode)).await? } else { ModeStats::default() };
+    let previous_best = if need_charts { personal_best(&app.db, &map.md5, mode, new.client, new.user_id, None).await? } else { None };
 
     let json = |v: &Option<std::collections::HashMap<String, u32>>| v.as_ref().map(|m| serde_json::to_string(m).unwrap_or_default());
+    let hits = i64::from(new.hits.n300 + new.hits.n100 + new.hits.n50 + if mode >= 2 { new.hits.ngeki + new.hits.nkatu } else { 0 });
+
+    let mut tx = app.db.begin().await?;
     let id = sqlx::query(
         "INSERT INTO scores (user_id, beatmap_id, beatmap_md5, mode, client, score, max_combo, n300, n100, n50, ngeki, nkatu, nmiss,
             mods, mods_json, statistics_json, max_statistics_json, accuracy, grade, perfect, passed, pp, has_replay, unranked,
@@ -396,15 +412,10 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
     .bind(now())
     .bind(new.started_at)
     .bind(&new.checksum)
-    .execute(&app.db)
+    .execute(&mut *tx)
     .await?
     .last_insert_rowid();
 
-    if let Some(data) = replay {
-        tokio::fs::write(replay_path(app, id), data).await?;
-    }
-
-    let hits = i64::from(new.hits.n300 + new.hits.n100 + new.hits.n50 + if mode >= 2 { new.hits.ngeki + new.hits.nkatu } else { 0 });
     sqlx::query(
         "UPDATE user_stats SET playcount = playcount + 1, total_score = total_score + ?, playtime = playtime + ?, total_hits = total_hits + ?
          WHERE user_id = ? AND mode = ?",
@@ -414,21 +425,59 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
     .bind(hits)
     .bind(new.user_id)
     .bind(i64::from(mode))
-    .execute(&app.db)
+    .execute(&mut *tx)
     .await?;
-    app.beatmaps.add_play(map.id, new.passed).await?;
+    sqlx::query("UPDATE beatmaps SET plays = plays + 1, passes = passes + ? WHERE id = ?")
+        .bind(i64::from(new.passed))
+        .bind(map.id)
+        .execute(&mut *tx)
+        .await?;
     if new.passed {
-        scoring::recalculate_stats(&app.db, &app.config.beatmaps, new.user_id, i64::from(mode)).await?;
+        scoring::recalculate_stats_conn(&mut tx, &app.config.beatmaps, new.user_id, i64::from(mode)).await?;
     }
-    let all_stats = crate::scoring::load_stats(&app.db, new.user_id).await?;
-    let stats_after = all_stats[mode as usize].clone();
-    for session in [app.online.stable(new.user_id as i32), app.online.lazer(new.user_id as i32)].into_iter().flatten() {
-        session.state.lock().stats = all_stats.clone();
+    tx.commit().await?;
+    app.beatmaps.record_play_in_cache(map.id, new.passed);
+
+    if let Some(data) = replay {
+        tokio::fs::write(replay_path(app, id), data).await?;
     }
-    if let Some(session) = app.online.any(new.user_id as i32) {
-        app.online.broadcast_stable(&shrine_bancho::server::user_stats(&session.stats()), None);
-    }
-    let new_best = personal_best(&app.db, &map.md5, mode, new.client, new.user_id, None).await?;
+
+    let stable_session = app.online.stable(new.user_id as i32);
+    let lazer_session = app.online.lazer(new.user_id as i32);
+    let stats_after = if need_charts || stable_session.is_some() || lazer_session.is_some() {
+        let mode_stats = crate::scoring::load_mode_stats(&app.db, new.user_id, i64::from(mode)).await?;
+        for session in [&stable_session, &lazer_session].into_iter().flatten() {
+            session.state.lock().stats[mode as usize] = mode_stats.clone();
+        }
+        if let Some(session) = stable_session.as_ref().or(lazer_session.as_ref()) {
+            app.online.broadcast_stable(&shrine_bancho::server::user_stats(&session.stats()), None);
+        }
+        mode_stats
+    } else {
+        ModeStats::default()
+    };
+
+    let new_best = if need_charts {
+        // When the new play cannot beat `previous_best`, avoid re-querying personal_best.
+        if !new.passed || new.unranked || previous_best.as_ref().is_some_and(|(prev, _)| new.score <= prev.score) {
+            previous_best.clone()
+        } else {
+            personal_best(&app.db, &map.md5, mode, new.client, new.user_id, None).await?
+        }
+    } else if new.passed && !new.unranked {
+        // Lazer submit only uses `new_best` when this submission is itself the new PB.
+        let is_pb: Option<i64> =
+            sqlx::query_scalar("SELECT score_id FROM best_scores WHERE beatmap_md5 = ? AND mode = ? AND client = ? AND user_id = ?")
+                .bind(&map.md5)
+                .bind(i64::from(mode))
+                .bind(new.client)
+                .bind(new.user_id)
+                .fetch_optional(&app.db)
+                .await?;
+        if is_pb == Some(id) { personal_best(&app.db, &map.md5, mode, new.client, new.user_id, None).await? } else { None }
+    } else {
+        None
+    };
     Ok(Submitted { id, pp, previous_best, new_best, stats_before, stats_after })
 }
 

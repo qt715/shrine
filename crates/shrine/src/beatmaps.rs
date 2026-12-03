@@ -156,12 +156,15 @@ pub struct Beatmaps {
     by_md5_cache: DashMap<String, Beatmap>,
     /// Bounded in-memory cache of frozen beatmapset JSON (with `policy` applied).
     set_json_cache: DashMap<i64, Arc<Value>>,
+    /// Bounded in-memory cache of parsed `rosu_pp::Beatmap` keyed by `(beatmap_id, md5)`.
+    pp_map_cache: DashMap<(i64, String), Arc<rosu_pp::Beatmap>>,
     pub policy: RankPolicy,
 }
 
 const NEGATIVE_TTL: Duration = Duration::from_secs(600);
 const BEATMAP_CACHE_CAP: usize = 512;
 const SET_CACHE_CAP: usize = 256;
+const PP_MAP_CACHE_CAP: usize = 16;
 
 impl Beatmaps {
     pub fn new(db: SqlitePool, http: reqwest::Client, config: &Config) -> Self {
@@ -180,6 +183,7 @@ impl Beatmaps {
             by_id_cache: DashMap::new(),
             by_md5_cache: DashMap::new(),
             set_json_cache: DashMap::new(),
+            pp_map_cache: DashMap::new(),
             policy: RankPolicy::new(&config.beatmaps),
         }
     }
@@ -442,11 +446,17 @@ impl Beatmaps {
 
     /// Path to the verified `.osu` file for `map`, downloading it if needed.
     pub async fn osu_file(&self, map: &Beatmap) -> Result<PathBuf> {
+        let _ = self.osu_bytes(map).await?;
+        Ok(self.osu_dir.join(format!("{}.osu", map.id)))
+    }
+
+    /// Contents of the verified `.osu` file for `map`, downloading it if needed.
+    pub async fn osu_bytes(&self, map: &Beatmap) -> Result<Vec<u8>> {
         let path = self.osu_dir.join(format!("{}.osu", map.id));
         if let Ok(data) = tokio::fs::read(&path).await
             && md5_hex(&data) == map.md5
         {
-            return Ok(path);
+            return Ok(data);
         }
         // catboy serves `/osu/{id}`, osu.direct `/api/osu/{id}`; the md5 check makes a wrong file harmless.
         let mut last_error = None;
@@ -462,7 +472,7 @@ impl Beatmaps {
                         let tmp = path.with_extension("osu.tmp");
                         tokio::fs::write(&tmp, &data).await?;
                         tokio::fs::rename(&tmp, &path).await?;
-                        return Ok(path);
+                        return Ok(data.to_vec());
                     }
                     Ok(_) => last_error = Some(anyhow::anyhow!("{url} returned a .osu that does not match md5 {}", map.md5)),
                     Err(e) => last_error = Some(e),
@@ -472,12 +482,24 @@ impl Beatmaps {
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no beatmap mirror configured")))
     }
 
-    pub async fn add_play(&self, map_id: i64, passed: bool) -> Result<()> {
-        sqlx::query("UPDATE beatmaps SET plays = plays + 1, passes = passes + ? WHERE id = ?")
-            .bind(i64::from(passed))
-            .bind(map_id)
-            .execute(&self.db)
-            .await?;
+    /// Returns a cached parsed `rosu_pp::Beatmap` if present, otherwise returns the verified `.osu`
+    /// bytes so the caller can parse and calculate pp in a single blocking task.
+    pub async fn pp_map_or_bytes(&self, map: &Beatmap) -> Result<std::result::Result<Arc<rosu_pp::Beatmap>, Vec<u8>>> {
+        let key = (map.id, map.md5.clone());
+        if let Some(cached) = self.pp_map_cache.get(&key) {
+            return Ok(Ok(cached.clone()));
+        }
+        Ok(Err(self.osu_bytes(map).await?))
+    }
+
+    pub fn cache_pp_map(&self, id: i64, md5: String, map: Arc<rosu_pp::Beatmap>) {
+        if self.pp_map_cache.len() >= PP_MAP_CACHE_CAP {
+            self.pp_map_cache.clear();
+        }
+        self.pp_map_cache.insert((id, md5), map);
+    }
+
+    pub fn record_play_in_cache(&self, map_id: i64, passed: bool) {
         if let Some(mut m) = self.by_id_cache.get_mut(&map_id) {
             m.plays += 1;
             m.passes += i64::from(passed);
@@ -486,7 +508,6 @@ impl Beatmaps {
                 by_md5.passes = m.passes;
             }
         }
-        Ok(())
     }
 
     /// Searches the mirror; returns osu!api v2 shaped beatmapsets.
