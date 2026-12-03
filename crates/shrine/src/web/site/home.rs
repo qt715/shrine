@@ -89,7 +89,7 @@ pub async fn index(State(app): State<AppState>, viewer: Viewer) -> PageResult {
             }
             section.card { h2 { "This week's top plays" } p.muted { "The highest performance scores submitted in the last seven days." }
                 @if plays.is_empty() { p.empty-state { "No ranked plays this week yet. The next great score could be yours." } }
-                @else { @for score in plays.iter() { (super::users::score_row(score, maps, None, true)) } }
+                @else { @for score in plays.iter() { (super::users::score_row(score, maps, None, true, true)) } }
             }
             section.card { h2 { "New faces" }
                 @if newest.is_empty() { p.empty-state { "The community starts with you. Create an account to join." } }

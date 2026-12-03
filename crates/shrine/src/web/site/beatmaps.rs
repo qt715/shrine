@@ -25,15 +25,31 @@ pub const CSS: &str = r#"
 .map-tile h2 { margin:4px 0 10px; font-size:1.15rem; }
 .map-tile h2 a { color:var(--fg); }
 .map-tile-meta { display:flex; gap:10px; flex-wrap:wrap; margin-top:14px; color:var(--muted); font-size:.85rem; }
-.map-cover { width:100%; height:230px; object-fit:cover; border-radius:var(--radius); background:var(--surface-2); margin-bottom:20px; }
-.map-actions { display:flex; gap:16px; align-items:center; flex-wrap:wrap; margin-top:20px; }
-.map-difficulties { display:flex; flex-wrap:wrap; gap:8px; margin:18px 0; }
-.map-difficulties a { display:block; padding:10px 14px; border:1px solid var(--border); background:var(--surface); border-radius:8px; }
-.map-difficulties a.active { border-color:var(--accent); background:var(--surface-2); }
-.map-difficulties small { display:block; color:var(--muted); }
-.map-tags { overflow-wrap:anywhere; }
+.map-hero { position:relative; overflow:hidden; border-radius:var(--radius); background:#1c1f26; margin-bottom:16px; min-height:190px; display:flex; align-items:flex-end; color:#fff; }
+.map-hero-bg { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; filter:brightness(.45) saturate(1.1); }
+.map-hero::after { content:""; position:absolute; inset:0; background:linear-gradient(to top, rgb(0 0 0/.7), rgb(0 0 0/0) 75%); pointer-events:none; }
+.map-hero-body { position:relative; z-index:1; padding:20px 24px; width:100%; }
+.map-hero h1 { font-size:1.6rem; margin:0 0 6px; text-shadow:0 1px 3px rgb(0 0 0/.6); overflow-wrap:anywhere; }
+.map-hero h1 .map-hero-artist { font-weight:500; color:rgb(255 255 255/.8); }
+.map-hero-meta { display:flex; flex-wrap:wrap; gap:6px 14px; align-items:center; color:rgb(255 255 255/.85); font-size:.92rem; }
+.map-hero a:not(.button) { color:#fff; }
+.map-hero .badge { background:rgb(0 0 0/.4); }
+.map-actions { display:flex; gap:16px; align-items:center; flex-wrap:wrap; margin-top:14px; }
+.map-difficulties { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 16px; }
+.map-difficulties a { display:flex; align-items:center; gap:8px; padding:6px 10px 6px 8px; border:1px solid var(--sr); border-left-width:4px; border-radius:8px; color:var(--fg); background:color-mix(in srgb, var(--sr) 10%, var(--surface)); }
+.map-difficulties a:hover { text-decoration:none; background:color-mix(in srgb, var(--sr) 22%, var(--surface)); }
+.map-difficulties a.active { background:color-mix(in srgb, var(--sr) 32%, var(--surface)); box-shadow:0 0 0 1px var(--sr); }
+.star-pill { display:inline-block; padding:1px 7px; border-radius:999px; background:var(--sr); color:var(--sr-fg); font-size:.78rem; font-weight:700; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.map-detail-head { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 12px; margin-bottom:10px; }
+.map-detail-head h2 { margin:0; font-size:1.1rem; }
+.map-stats { display:grid; grid-template-columns:repeat(auto-fill, minmax(104px, 1fr)); gap:10px 18px; margin:0; }
+.map-stats dt { color:var(--muted); font-size:.72rem; text-transform:uppercase; letter-spacing:.04em; }
+.map-stats dd { margin:0; font-weight:600; font-variant-numeric:tabular-nums; }
+.map-tags { margin-top:12px; color:var(--muted); font-size:.9rem; }
+.map-tags summary { cursor:pointer; }
+.map-tags p { margin:6px 0 0; overflow-wrap:anywhere; }
 .map-leaderboard table { min-width:960px; }
-@media(max-width:500px) { .map-cover { height:155px; } .map-actions { gap:12px; } }
+@media(max-width:500px) { .map-hero { min-height:150px; } .map-hero-body { padding:16px; } .map-hero h1 { font-size:1.3rem; } .map-actions { gap:12px; } }
 "#;
 pub const JS: &str = r#"
 (() => {
@@ -200,7 +216,7 @@ fn map_url(set: i64, beatmap: i64, mode: i64, client: &str) -> String {
 }
 
 fn stat(label: &str, value: impl std::fmt::Display) -> Markup {
-    html! { div.stat { div.label { (label) } div.value { (value) } } }
+    html! { div { dt { (label) } dd { (value) } } }
 }
 
 async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>, Query(q): Query<DetailQuery>) -> PageResult {
@@ -256,43 +272,50 @@ async fn detail(State(app): State<AppState>, viewer: Viewer, Path(id): Path<i64>
         &format!("{} — {}", selected.artist, selected.title),
         html! {
             div data-beatmapset=(id) {
-                img.map-cover src={ "https://assets.ppy.sh/beatmaps/" (id) "/covers/cover.jpg" } alt="";
-                p.muted { (selected.artist) }
-                h1 { (selected.title) }
-                p { "mapped by " strong { (selected.creator) } " " (fmt::status_badge(selected.status)) }
-                @if let Some(source) = set["source"].as_str().filter(|s| !s.is_empty()) { p.muted { "Source: " (source) } }
-                @if let Some(tags) = set["tags"].as_str().filter(|s| !s.is_empty()) { p.muted.map-tags { "Tags: " (tags) } }
-                div.map-actions {
-                    a.button href={ "/d/" (id) } { "Download" }
-                    a href={ "osu://dl/" (id) } { "Open in osu!" }
-                    a href={ "https://osu.ppy.sh/beatmapsets/" (id) } target="_blank" rel="noopener" { "Official page ↗" }
-                }
-                h2 { "Difficulties" }
-                nav.map-difficulties aria-label="Difficulty" {
-                    @for map in &maps {
-                        a class=(if map.id==selected.id {"active"} else {""}) href=(map_url(id,map.id,map.mode,client)) {
-                            (map.version)
-                            small { (fmt::mode_name(map.mode)) " · " (format!("{:.2}",map.stars)) " ★" }
+                section.map-hero {
+                    img.map-hero-bg src={ "https://assets.ppy.sh/beatmaps/" (id) "/covers/cover.jpg" } alt="";
+                    div.map-hero-body {
+                        h1 { span.map-hero-artist { (selected.artist) " – " } (selected.title) }
+                        div.map-hero-meta {
+                            span { "mapped by " strong { (selected.creator) } }
+                            (fmt::status_badge(selected.status))
+                            @if let Some(source) = set["source"].as_str().filter(|s| !s.is_empty()) { span { "from " (source) } }
+                        }
+                        div.map-actions {
+                            a.button href={ "/d/" (id) } { "Download" }
+                            a href={ "osu://dl/" (id) } { "Open in osu!" }
+                            a href={ "https://osu.ppy.sh/beatmapsets/" (id) } target="_blank" rel="noopener" { "Official page ↗" }
                         }
                     }
                 }
                 section.card {
-                    h2 { (selected.version) " · " (fmt::mode_name(mode)) }
-                    @if mode != selected.mode { p.muted { "Converted difficulty. Map statistics below describe the original osu!standard difficulty." } }
-                    div.stats {
-                        (stat("Stars", format!("{:.2} ★", selected.stars)))
+                    nav.map-difficulties aria-label="Difficulty" {
+                        @for map in &maps {
+                            a class={ (fmt::star_class(map.stars)) @if map.id == selected.id { " active" } } href=(map_url(id,map.id,map.mode,client))
+                                aria-current=[(map.id == selected.id).then_some("page")] title=(fmt::mode_name(map.mode)) {
+                                span.star-pill { (format!("{:.2}", map.stars)) " ★" }
+                                (map.version)
+                            }
+                        }
+                    }
+                    div.map-detail-head {
+                        h2 { (selected.version) }
+                        span.muted { (fmt::mode_name(mode)) @if mode != selected.mode { " · converted; map statistics are for the osu!standard original" } }
+                    }
+                    dl.map-stats {
+                        div class=(fmt::star_class(selected.stars)) { dt { "Stars" } dd { span.star-pill { (format!("{:.2}", selected.stars)) " ★" } } }
                         (stat("Length", fmt::duration(selected.total_length)))
                         (stat("BPM", format!("{:.1}", selected.bpm)))
                         (stat("CS / AR", format!("{:.1} / {:.1}",selected.cs,selected.ar)))
                         (stat("OD / HP", format!("{:.1} / {:.1}",selected.od,selected.hp)))
                         (stat("Max combo",format!("{}×",fmt::number(selected.max_combo))))
-                        (stat("Server plays",fmt::number(plays)))
-                        (stat("Server passes",fmt::number(passes)))
                         @if let Some(json) = json {
                             @if let Some(circles) = json["count_circles"].as_i64() { (stat("Circles",fmt::number(circles))) }
                             @if let Some(sliders) = json["count_sliders"].as_i64() { (stat("Sliders",fmt::number(sliders))) }
                         }
+                        (stat("Plays / passes", format!("{} / {}", fmt::number(plays), fmt::number(passes))))
                     }
+                    @if let Some(tags) = set["tags"].as_str().filter(|s| !s.is_empty()) { details.map-tags { summary { "Tags" } p { (tags) } } }
                 }
                 h2 { "Leaderboard" }
                 nav.tabs aria-label="Score client" {

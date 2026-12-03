@@ -32,7 +32,7 @@ pub struct App {
 
 impl App {
     pub async fn new(config: Config) -> Result<AppState> {
-        for dir in ["replays", "osu", "avatars", "screenshots"] {
+        for dir in ["replays", "osu", "avatars", "banners", "screenshots"] {
             std::fs::create_dir_all(config.data_path(dir)).with_context(|| format!("creating {dir} directory"))?;
         }
         let db = open_db(&config).await?;

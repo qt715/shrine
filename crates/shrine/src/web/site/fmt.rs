@@ -19,6 +19,51 @@ pub fn mode_slug(mode: i64) -> &'static str {
     MODE_SLUGS.get(mode as usize).copied().unwrap_or("osu")
 }
 
+/// CSS class for a star rating's colour, in 0.1★ steps (`sr-0` … `sr-100`); see [`star_css`].
+pub fn star_class(stars: f64) -> String {
+    format!("sr-{}", (stars * 10.0).round().clamp(0.0, 100.0) as u32)
+}
+
+/// One rule per [`star_class`] setting `--sr` (background) and `--sr-fg` (text on it): the
+/// osu! star rating spectrum, interpolated like osu-web's (sRGB, gamma 2.2). The site's CSP
+/// forbids inline styles, so the colour can't be set per element.
+pub fn star_css() -> String {
+    const STOPS: [(f64, [u8; 3]); 11] = [
+        (0.1, [0x42, 0x90, 0xfb]),
+        (1.25, [0x4f, 0xc0, 0xff]),
+        (2.0, [0x4f, 0xff, 0xd5]),
+        (2.5, [0x7c, 0xff, 0x4f]),
+        (3.3, [0xf6, 0xf0, 0x5c]),
+        (4.2, [0xff, 0x80, 0x68]),
+        (4.9, [0xff, 0x4e, 0x6f]),
+        (5.8, [0xc6, 0x45, 0xb8]),
+        (6.7, [0x65, 0x63, 0xde]),
+        (7.7, [0x18, 0x15, 0x8e]),
+        (9.0, [0x00, 0x00, 0x00]),
+    ];
+    let mut css = String::new();
+    for step in 0..=100u32 {
+        let stars = f64::from(step) / 10.0;
+        let rgb = if stars < 0.1 {
+            [0xaa, 0xaa, 0xaa]
+        } else if stars >= 9.0 {
+            [0, 0, 0]
+        } else {
+            let i = STOPS.iter().rposition(|(s, _)| *s <= stars).unwrap_or(0);
+            let ((s0, a), (s1, b)) = (STOPS[i], STOPS[i + 1]);
+            let t = (stars - s0) / (s1 - s0);
+            let mix = |x: u8, y: u8| {
+                let (x, y) = ((f64::from(x) / 255.0).powf(2.2), (f64::from(y) / 255.0).powf(2.2));
+                ((x + (y - x) * t).powf(1.0 / 2.2) * 255.0).round() as u8
+            };
+            [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2])]
+        };
+        let fg = if stars >= 6.5 { "#f6f05c" } else { "rgb(0 0 0/.75)" };
+        let _ = writeln!(css, ".sr-{step}{{--sr:#{:02x}{:02x}{:02x};--sr-fg:{fg}}}", rgb[0], rgb[1], rgb[2]);
+    }
+    css
+}
+
 pub fn mode_name(mode: i64) -> &'static str {
     MODE_NAMES.get(mode as usize).copied().unwrap_or("osu!")
 }

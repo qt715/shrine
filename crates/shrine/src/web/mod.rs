@@ -44,6 +44,7 @@ pub fn router(app: AppState, tls: bool) -> Router {
         .route("/", get(site::home::index).post(stable_bancho_fallback))
         .route("/users", post(register::register))
         .route("/a/{id}", get(avatar))
+        .route("/banners/{id}", get(banner))
         .merge(site::router())
         .merge(stable::router())
         .merge(crate::lazer::router())
@@ -116,6 +117,13 @@ async fn avatar(State(app): State<AppState>, Path(id): Path<String>) -> Response
         Body::from(include_bytes!("site/default-avatar.png").as_slice()),
     )
         .into_response()
+}
+
+async fn banner(State(app): State<AppState>, Path(id): Path<i64>) -> Response {
+    match tokio::fs::read(app.config.data_path(format!("banners/{id}.jpg"))).await {
+        Ok(data) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "max-age=60")], data).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// `b.<domain>`: thumbnails and previews are public osu! assets, redirect there.

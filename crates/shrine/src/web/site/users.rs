@@ -1,6 +1,7 @@
 use super::{PageResult, SiteError, Viewer, fmt, layout};
 use crate::{
     beatmaps::Beatmap,
+    online::ModeStats,
     scores::ScoreRow,
     state::AppState,
     users::{self, privileges},
@@ -17,8 +18,11 @@ use sqlx::AssertSqlSafe;
 use std::collections::HashMap;
 
 pub const CSS: &str = r#"
-.player-header{display:flex;align-items:center;gap:24px}.player-header h1{margin-bottom:6px}.player-header .badges{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}.player-about{white-space:pre-wrap;overflow-wrap:anywhere}.player-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}.player-tile{display:flex;align-items:center;gap:12px;padding:12px;border:1px solid var(--border);border-radius:8px}.profile-score{display:grid;grid-template-columns:42px minmax(0,1fr) auto;gap:12px;padding:14px 0;border-bottom:1px solid var(--border);align-items:center}.profile-score:last-child{border-bottom:0}.score-meta{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:5px;font-size:.85rem;color:var(--muted)}.score-value{text-align:right;white-space:nowrap}.profile-score .map{overflow-wrap:anywhere}.empty-state{padding:20px 0;color:var(--muted)}.profile-grades{display:flex;flex-wrap:wrap;gap:20px;margin-top:18px}
-@media(max-width:480px){.player-header{gap:14px;align-items:flex-start}.player-header>.avatar{width:80px;height:80px}.profile-score{gap:7px;grid-template-columns:32px minmax(0,1fr) auto}.score-value{font-size:.85rem}}
+.player-header{padding:0;overflow:hidden}.player-identity{display:flex;align-items:center;gap:24px;padding:18px 20px}.player-header h1{margin-bottom:6px}.player-header .badges{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}.player-about{white-space:pre-wrap;overflow-wrap:anywhere}.player-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}.player-tile{display:flex;align-items:center;gap:12px;padding:12px;border:1px solid var(--border);border-radius:8px}.profile-score{display:grid;grid-template-columns:42px minmax(0,1fr) auto;gap:12px;padding:14px 0;border-bottom:1px solid var(--border);align-items:center}.profile-score:last-child{border-bottom:0}.score-meta{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:5px;font-size:.85rem;color:var(--muted)}.score-value{text-align:right;white-space:nowrap}.profile-score .map{overflow-wrap:anywhere}.empty-state{padding:20px 0;color:var(--muted)}.profile-grades{display:flex;flex-wrap:wrap;gap:20px;margin-top:18px}
+.player-banner{display:block;width:100%;aspect-ratio:15/4;max-height:300px;object-fit:cover;background:var(--surface-2)}
+.has-banner .player-identity{align-items:flex-end}.has-banner .player-identity>.avatar{margin-top:-56px;border:4px solid var(--surface);box-sizing:content-box}
+.mode-summary{margin-top:18px}
+@media(max-width:480px){.player-identity{gap:14px;align-items:flex-start}.player-identity>.avatar{width:80px;height:80px}.has-banner .player-identity>.avatar{margin-top:-40px}.profile-score{gap:7px;grid-template-columns:32px minmax(0,1fr) auto}.score-value{font-size:.85rem}}
 "#;
 pub const JS: &str = "";
 
@@ -100,25 +104,22 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
         return Ok(Redirect::permanent(&format!("/users/{}{suffix}", player.id)).into_response());
     }
     let stats = crate::scoring::load_stats(&app.db, player.id).await?;
-    let mode = requested_mode.unwrap_or_else(|| {
-        if stats[0].playcount > 0 {
-            0
-        } else {
-            stats.iter().enumerate().max_by_key(|(i, s)| (s.playcount, std::cmp::Reverse(*i))).map_or(0, |(i, _)| i as i64)
-        }
-    });
-    let stat = &stats[mode as usize];
+    // No mode in the URL: the overall view across every mode.
+    let mode = requested_mode;
+    let overall = overall_stats(&stats);
+    let stat = mode.map_or(&overall, |m| &stats[m as usize]);
     let (country_rank, pinned, best, firsts, recent, favourites) = {
         let mut conn = app.db.acquire().await?;
-        let country_rank: i64 = if stat.pp > 0.0 {
-            sqlx::query_scalar("SELECT COUNT(*) + 1 FROM user_stats s JOIN users u ON u.id=s.user_id WHERE s.mode=? AND s.pp>? AND u.country=? AND u.id != 1 AND (u.privileges & 1)=1")
-                .bind(mode).bind(stat.pp).bind(&player.country).fetch_one(&mut *conn).await?
-        } else {
-            0
+        let country_rank: i64 = match mode {
+            Some(mode) if stat.pp > 0.0 => {
+                sqlx::query_scalar("SELECT COUNT(*) + 1 FROM user_stats s JOIN users u ON u.id=s.user_id WHERE s.mode=? AND s.pp>? AND u.country=? AND u.id != 1 AND (u.privileges & 1)=1")
+                    .bind(mode).bind(stat.pp).bind(&player.country).fetch_one(&mut *conn).await?
+            }
+            _ => 0,
         };
         let pinned: Vec<ScoreRow> = sqlx::query_as(
             "SELECT s.*, u.username, u.country FROM lazer_pins p JOIN scores s ON s.id=p.score_id JOIN users u ON u.id=s.user_id
-             WHERE p.user_id=? AND s.user_id=? AND s.mode=? ORDER BY s.pp DESC, s.id DESC LIMIT 50",
+             WHERE p.user_id=? AND s.user_id=? AND (?3 IS NULL OR s.mode=?3) ORDER BY s.pp DESC, s.id DESC LIMIT 50",
         )
         .bind(player.id)
         .bind(player.id)
@@ -127,7 +128,7 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
         .await?;
         let best: Vec<ScoreRow> = sqlx::query_as(
             "SELECT s.*, u.username, u.country FROM user_best_pp bp JOIN scores s ON s.id=bp.score_id JOIN users u ON u.id=s.user_id
-             WHERE bp.user_id=? AND bp.mode=? ORDER BY bp.pp DESC, bp.score_id ASC LIMIT 50",
+             WHERE bp.user_id=? AND (?2 IS NULL OR bp.mode=?2) ORDER BY bp.pp DESC, bp.score_id ASC LIMIT 50",
         )
         .bind(player.id)
         .bind(mode)
@@ -138,7 +139,7 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
         } else {
             sqlx::query_as(
                 "SELECT s.*, u.username, u.country FROM map_firsts f JOIN scores s ON s.id=f.score_id JOIN users u ON u.id=s.user_id
-                 WHERE f.user_id=? AND f.mode=? ORDER BY f.created_at DESC LIMIT 50",
+                 WHERE f.user_id=? AND (?2 IS NULL OR f.mode=?2) ORDER BY f.created_at DESC LIMIT 50",
             )
             .bind(player.id)
             .bind(mode)
@@ -161,25 +162,35 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
     let rooms = super::rooms::user_rooms(&app, player.id, 10).await?;
     let stable = app.online.stable(player.id32()).is_some();
     let lazer = app.online.lazer(player.id32()).is_some();
+    let banner = crate::images::banner_url(&app.config, player.id);
+    let scope = if mode.is_some() { "in this mode " } else { "" };
     let body = html! {
         @if restricted { div.notice.error { strong { "Restricted player" } " · This profile is only visible to administrators." } }
-        header.card.player-header {
-            (fmt::avatar(player.id, 112))
-            div { h1 { (player.username) } div { (fmt::flag(&player.country)) " " (player.country) }
-                div.badges { @for (bit, name) in [(privileges::OWNER,"Owner"),(privileges::ADMIN,"Admin"),(privileges::MODERATOR,"Moderator"),(privileges::SUPPORTER,"Supporter")] { @if player.privileges & bit != 0 { span.badge { (name) } } } }
-                div.muted { "Joined " (fmt::date(player.created_at)) " · "
-                    @if stable || lazer { "Online now · " @if stable { (fmt::client_badge("stable")) } " " @if lazer { (fmt::client_badge("lazer")) } }
-                    @else { "Last seen " (fmt::ago(player.last_seen)) }
+        header.card.player-header.has-banner[banner.is_some()] {
+            @if let Some(url) = &banner { img.player-banner src=(url) alt=""; }
+            div.player-identity {
+                (fmt::avatar(player.id, 112))
+                div { h1 { (player.username) } div { (fmt::flag(&player.country)) " " (crate::country::name(&player.country).unwrap_or(&player.country)) }
+                    div.badges { @for (bit, name) in [(privileges::OWNER,"Owner"),(privileges::ADMIN,"Admin"),(privileges::MODERATOR,"Moderator"),(privileges::SUPPORTER,"Supporter")] { @if player.privileges & bit != 0 { span.badge { (name) } } } }
+                    div.muted { "Joined " (fmt::date(player.created_at)) " · "
+                        @if stable || lazer { "Online now · " @if stable { (fmt::client_badge("stable")) } " " @if lazer { (fmt::client_badge("lazer")) } }
+                        @else { "Last seen " (fmt::ago(player.last_seen)) }
+                    }
                 }
             }
         }
-        (fmt::mode_tabs(mode, |slug| format!("/users/{}/{slug}", player.id)))
+        nav.tabs aria-label="Game mode" {
+            a href={ "/users/" (player.id) } class=[mode.is_none().then_some("active")] { "Overall" }
+            @for m in 0..4 { a href={ "/users/" (player.id) "/" (fmt::mode_slug(m)) } class=[(mode == Some(m)).then_some("active")] { (fmt::mode_name(m)) } }
+        }
         section.card {
             div.stats {
-                (stat_box("Global rank", if stat.pp > 0.0 { format!("#{}", fmt::number(stat.rank)) } else { "—".into() }))
-                (stat_box("Country rank", if stat.pp > 0.0 { format!("#{}", fmt::number(country_rank)) } else { "—".into() }))
-                (stat_box("Performance", fmt::pp(stat.pp)))
-                (stat_box("Accuracy", fmt::accuracy(stat.accuracy)))
+                @if mode.is_some() {
+                    (stat_box("Global rank", if stat.pp > 0.0 { format!("#{}", fmt::number(stat.rank)) } else { "—".into() }))
+                    (stat_box("Country rank", if stat.pp > 0.0 { format!("#{}", fmt::number(country_rank)) } else { "—".into() }))
+                    (stat_box("Performance", fmt::pp(stat.pp)))
+                    (stat_box("Accuracy", fmt::accuracy(stat.accuracy)))
+                }
                 (stat_box("Play count", fmt::number(stat.playcount)))
                 (stat_box("Playtime", fmt::playtime(stat.playtime)))
                 (stat_box("Ranked score", fmt::number(stat.ranked_score)))
@@ -188,12 +199,22 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
                 (stat_box("Total hits", fmt::number(stat.total_hits)))
             }
             div.profile-grades { @for (grade, count) in [("XH",stat.count_xh),("X",stat.count_x),("SH",stat.count_sh),("S",stat.count_s),("A",stat.count_a)] { div { (fmt::grade(grade,true)) " " (fmt::number(count)) } } }
+            @if mode.is_none() {
+                div.table-scroll { table.mode-summary {
+                    thead { tr { th { "Mode" } th.right { "Global rank" } th.right { "Performance" } th.right { "Accuracy" } th.right { "Play count" } } }
+                    tbody { @for (m, s) in stats.iter().enumerate() {
+                        tr { td { a href={ "/users/" (player.id) "/" (fmt::mode_slug(m as i64)) } { (fmt::mode_name(m as i64)) } }
+                            td.right { @if s.pp > 0.0 { "#" (fmt::number(s.rank)) } @else { "—" } }
+                            td.right { (fmt::pp(s.pp)) } td.right { (fmt::accuracy(s.accuracy)) } td.right { (fmt::number(s.playcount)) } }
+                    } }
+                } }
+            }
         }
         section.card { h2 { "About" } @if player.userpage.trim().is_empty() { p.empty-state { "This player hasn't written an introduction yet." } } @else { div.player-about { (player.userpage) } } }
-        (score_section("Pinned scores", "No pinned scores in this mode yet.", &pinned, &maps, false))
-        (score_section("Best performance", "No ranked performance plays in this mode yet.", &best, &maps, true))
-        (score_section("First places", "No first-place scores in this mode yet.", &firsts, &maps, false))
-        (score_section("Recent plays", "No plays in this mode in the last 24 hours.", &recent, &maps, false))
+        (score_section("Pinned scores", &format!("No pinned scores {scope}yet."), &pinned, &maps, false, mode.is_none()))
+        (score_section("Best performance", &format!("No ranked performance plays {scope}yet."), &best, &maps, mode.is_some(), mode.is_none()))
+        (score_section("First places", &format!("No first-place scores {scope}yet."), &firsts, &maps, false, mode.is_none()))
+        (score_section("Recent plays", &format!("No plays {scope}in the last 24 hours."), &recent, &maps, false, mode.is_none()))
         section.card { h2 { "Favourite beatmaps" }
             @if favourites.is_empty() { p.empty-state { "No favourite beatmaps yet." } }
             @else { div.player-grid { @for (id, artist, title) in &favourites { a.player-tile.map href={ "/beatmapsets/" (id) } { div { strong { (title) } div.muted { (artist) } } } } } }
@@ -206,9 +227,30 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
 fn stat_box(label: &str, value: String) -> Markup {
     html! { div.stat { div.label { (label) } div.value { (value) } } }
 }
-async fn profile_scores(conn: &mut sqlx::SqliteConnection, id: i64, mode: i64, tail: &str) -> Result<Vec<ScoreRow>, sqlx::Error> {
+
+/// Totals across modes. pp, rank and accuracy aren't comparable between modes, so they stay
+/// zero here and the overall view shows them per mode instead.
+fn overall_stats(stats: &[ModeStats; 4]) -> ModeStats {
+    let mut all = ModeStats::default();
+    for s in stats {
+        all.ranked_score += s.ranked_score;
+        all.total_score += s.total_score;
+        all.playcount += s.playcount;
+        all.playtime += s.playtime;
+        all.total_hits += s.total_hits;
+        all.max_combo = all.max_combo.max(s.max_combo);
+        all.count_xh += s.count_xh;
+        all.count_x += s.count_x;
+        all.count_sh += s.count_sh;
+        all.count_s += s.count_s;
+        all.count_a += s.count_a;
+    }
+    all
+}
+
+async fn profile_scores(conn: &mut sqlx::SqliteConnection, id: i64, mode: Option<i64>, tail: &str) -> Result<Vec<ScoreRow>, sqlx::Error> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT s.*, u.username, u.country FROM scores s JOIN users u ON u.id=s.user_id WHERE s.user_id=? AND s.mode=? {tail}"
+        "SELECT s.*, u.username, u.country FROM scores s JOIN users u ON u.id=s.user_id WHERE s.user_id=?1 AND (?2 IS NULL OR s.mode=?2) {tail}"
     )))
     .bind(id)
     .bind(mode)
@@ -221,7 +263,7 @@ fn weighted_pp(pp: f64, index: usize) -> f64 {
 fn score_section(title: &str, empty: &str, scores: &[ScoreRow], maps: &HashMap<String, Beatmap>, weighted: bool) -> Markup {
     html! { section.card { h2 { (title) }
         @if scores.is_empty() { p.empty-state { (empty) } }
-        @else { div.score-list { @for (i, score) in scores.iter().enumerate() { (score_row(score, maps, weighted.then(|| weighted_pp(score.pp, i)), false)) } } }
+        @else { div.score-list { @for (i, score) in scores.iter().enumerate() { (score_row(score, maps, weighted.then(|| weighted_pp(score.pp, i)), false, show_mode)) } } }
     } }
 }
 pub(super) fn score_row(score: &ScoreRow, maps: &HashMap<String, Beatmap>, weighted: Option<f64>, show_player: bool) -> Markup {
@@ -230,7 +272,7 @@ pub(super) fn score_row(score: &ScoreRow, maps: &HashMap<String, Beatmap>, weigh
         div {
             @if let Some(map) = maps.get(&score.beatmap_md5) { a.map href=(fmt::beatmap_url(map)) { (fmt::beatmap_title(map)) } }
             @else { a.map href={ "/beatmaps/" (score.beatmap_id) } { "Beatmap #" (score.beatmap_id) } }
-            div.score-meta { (fmt::mods(score)) (fmt::client_badge(&score.client)) span { (fmt::accuracy(score.accuracy * 100.0)) } (fmt::ago(score.created_at))
+            div.score-meta { @if show_mode { span.badge { (fmt::mode_name(score.mode)) } } (fmt::mods(score)) (fmt::client_badge(&score.client)) span { (fmt::accuracy(score.accuracy * 100.0)) } (fmt::ago(score.created_at))
                 @if show_player { (fmt::user_link(score.user_id, &score.username, &score.country)) }
             }
         }

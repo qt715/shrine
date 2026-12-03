@@ -20,7 +20,8 @@ Both clients share accounts, friends, chat, presence and pp. A stable player see
 | Multiplayer | ✅ | ✅ (rooms, teams, playlists, quick play and ranked play) |
 | Beatmap search / download | ✅ osu!direct via mirror | ✅ mirror listing; streamed archives with ordered fallback mirrors |
 | In-game registration | ✅ | ✅ |
-| Avatars | ✅ (`data/avatars/<id>.png`) | ✅ (served from Shrine; the launcher trusts the server's host) |
+| Avatars | ✅ (cropped on the website, stored as 256×256 in `data/avatars/`) | ✅ (served from Shrine; the launcher trusts the server's host) |
+| Profile banners | website profile only (stable has no profile cover) | ✅ (profile cover, `data/banners/`) |
 
 Leaderboards are kept per client, because stable's classic score and lazer's standardised score can't be compared. pp and statistics are shared: the best pp play on each map counts, whichever client set it.
 
@@ -131,7 +132,7 @@ Non-room lazer endpoints and upstream restrictions are documented in [the endpoi
 | Beatmaps known to the server, and set pages with per-client leaderboards | `/beatmapsets`, `/beatmapsets/{id}`, `/b/{id}`, `/s/{id}` |
 | Scores with replay download | `/scores/{id}`, `/scores/{id}/download` |
 | Multiplayer, playlist and ranked-play history | `/multiplayer/rooms`, `/multiplayer/rooms/{id}` |
-| Log in, register, account settings (avatar, username, password, email, country, about me, sessions) | `/login`, `/register`, `/account` |
+| Log in, register, account settings (avatar and banner with cropping, username, password, email, country, about me, sessions) | `/login`, `/register`, `/account` |
 | Admin: server stats, roles, restrictions, silences, renames, password resets, score wipes, audit log | `/admin` |
 
 Website sessions are cookies (`HttpOnly`, `SameSite=Lax`, `Secure` on HTTPS). Every form carries an anti-CSRF token: the session's token once logged in, and a double-submit cookie token on the login and registration forms, so another site can't log a visitor into an account of its choosing. Logins are throttled per username and per client address. There is no email delivery, so a forgotten password is reset by an admin, who gets a one-time temporary password to pass on.

@@ -91,7 +91,7 @@ Tailscale has no wildcard names, so Shrine keeps its own CA and every player imp
 |---|---|
 | Logs | `journalctl -u shrine -f` |
 | Update | download the new release as in step 2, then `systemctl restart shrine` |
-| Backup | `sqlite3 /var/lib/shrine/data/shrine.db ".backup /root/shrine.db"`, plus `data/replays` and `data/avatars` |
+| Backup | `sqlite3 /var/lib/shrine/data/shrine.db ".backup /root/shrine.db"`, plus `data/replays`, `data/avatars` and `data/banners` |
 | Settings | edit `/var/lib/shrine/shrine.toml`, then `systemctl restart shrine` |
 | Close sign-ups | `allow_registration = false` under `[server]`; then create accounts with `shrine user add` |
 

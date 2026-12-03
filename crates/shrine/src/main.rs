@@ -8,6 +8,7 @@ mod commands;
 mod config;
 mod country;
 mod crypto;
+mod images;
 mod lazer;
 mod multiplayer;
 mod online;

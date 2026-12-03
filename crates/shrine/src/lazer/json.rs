@@ -98,7 +98,10 @@ pub fn compact_user(app: &AppState, id: i64, username: &str, country: &str) -> V
 pub fn user(app: &AppState, user: &User, stats: &[ModeStats; 4], mode: u8) -> Value {
     let mut v = compact_user(app, user.id, &user.username, &user.country);
     let rulesets: serde_json::Map<String, Value> = MODES.iter().zip(stats).map(|(m, s)| ((*m).to_owned(), statistics(s))).collect();
+    let cover = crate::images::banner_url(&app.config, user.id);
     let extra = json!({
+        "cover_url": cover,
+        "cover": {"custom_url": cover, "url": cover, "id": Value::Null},
         "join_date": iso(user.created_at),
         "last_visit": iso(user.last_seen.max(user.created_at)),
         "pm_friends_only": false,
@@ -118,7 +121,7 @@ pub fn user(app: &AppState, user: &User, stats: &[ModeStats; 4], mode: u8) -> Va
         "support_level": 3,
         "profile_order": ["me", "recent_activity", "top_ranks", "medals", "historical", "beatmaps", "kudosu"],
         "page": {"html": "", "raw": user.userpage},
-        "country": {"code": user.country, "name": user.country},
+        "country": {"code": user.country, "name": crate::country::name(&user.country).unwrap_or(&user.country)},
         "statistics": statistics(&stats[mode as usize]),
         "statistics_rulesets": rulesets,
     });

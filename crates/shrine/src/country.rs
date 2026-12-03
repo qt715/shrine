@@ -28,6 +28,22 @@ pub fn is_known(code: &str) -> bool {
     code.len() == 2 && bancho_index(code) != 0
 }
 
+    ("AX", "Åland Islands"),
+/// English name of a pickable code.
+pub fn name(code: &str) -> Option<&'static str> {
+    NAMES.iter().find(|(c, _)| c.eq_ignore_ascii_case(code)).map(|(_, n)| *n)
+}
+
+/// What a player typed into the country field: a known two-letter code or a country's English name,
+/// either in any case. Returns the upper-case code.
+pub fn lookup(input: &str) -> Option<&'static str> {
+    let input = input.trim();
+    if input.len() == 2 && is_known(input) {
+        return CODES.iter().find(|c| c.eq_ignore_ascii_case(input)).copied();
+    }
+    NAMES.iter().find(|(_, n)| n.to_lowercase() == input.to_lowercase()).map(|(c, _)| *c)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

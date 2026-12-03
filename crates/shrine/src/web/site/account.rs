@@ -12,10 +12,106 @@ use serde::Deserialize;
 
 use super::session::FormToken;
 use super::{Auth, PageResult, SessionUser, SiteError, Viewer, fmt, layout, session};
-use crate::{country, crypto, online::now, state::AppState, users};
+use crate::{country, crypto, images, online::now, state::AppState, users};
 
-pub const CSS: &str = ".auth-card{max-width:480px;margin:32px auto}.account-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:20px}.account-grid .card{margin:0}.account-grid textarea{min-height:140px}.account-intro{display:flex;gap:16px;align-items:center;margin-bottom:24px}.session-agent{overflow-wrap:anywhere}";
-pub const JS: &str = "";
+pub const CSS: &str = r#"
+.auth-card{max-width:480px;margin:32px auto}
+.account-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));grid-auto-flow:dense;gap:20px}.account-grid .card{margin:0}.account-grid textarea{min-height:140px}.account-grid form+form{margin-top:10px}
+.account-grid .card.wide{grid-column:1/-1}
+.account-intro{display:flex;gap:16px;align-items:center;margin-bottom:24px}.session-agent{overflow-wrap:anywhere}
+.upload-current{display:block;margin-bottom:12px}.upload-current.banner{width:100%;aspect-ratio:15/4;object-fit:cover;border-radius:8px;background:var(--surface-2)}
+.crop{margin-bottom:12px}
+.crop-stage{position:relative;overflow:hidden;border-radius:8px;background:var(--surface-2);touch-action:none;cursor:grab;user-select:none}
+.crop-stage:active{cursor:grabbing}
+.crop-stage.square{width:min(100%,300px);aspect-ratio:1}.crop-stage.banner{width:100%;aspect-ratio:15/4}
+.crop-stage img{position:absolute;left:0;top:0;max-width:none;transform-origin:0 0;pointer-events:none}
+.crop-stage.square::after{content:"";position:absolute;inset:0;border-radius:22%;box-shadow:0 0 0 999px rgb(0 0 0/.45);pointer-events:none}
+.crop-zoom{display:flex;gap:10px;align-items:center;margin-top:10px}.crop-zoom input{flex:1}
+"#;
+pub const JS: &str = r#"
+(() => {
+  // Lets the player frame an avatar or banner before uploading. The form posts the frame as
+  // source-pixel crop_* fields; without this script the server centres the crop instead.
+  for (const form of document.querySelectorAll('form[data-crop]')) {
+    const input = form.querySelector('input[type=file]');
+    const box = form.querySelector('.crop');
+    const stage = box.querySelector('.crop-stage');
+    const img = stage.querySelector('img');
+    const zoom = box.querySelector('input[type=range]');
+    const field = (k) => form.querySelector(`input[name=crop_${k}]`);
+    let url, nw = 0, nh = 0, base = 1, scale = 1, ox = 0, oy = 0;
+    const size = () => [stage.clientWidth, stage.clientHeight];
+    const render = () => {
+      const [w, h] = size();
+      ox = Math.min(0, Math.max(w - nw * scale, ox));
+      oy = Math.min(0, Math.max(h - nh * scale, oy));
+      img.style.width = `${nw * scale}px`;
+      img.style.height = `${nh * scale}px`;
+      img.style.transform = `translate(${ox}px, ${oy}px)`;
+      field('x').value = Math.round(-ox / scale);
+      field('y').value = Math.round(-oy / scale);
+      field('w').value = Math.round(w / scale);
+      field('h').value = Math.round(h / scale);
+    };
+    const zoomTo = (next, cx, cy) => {
+      const [w, h] = size();
+      cx ??= w / 2; cy ??= h / 2;
+      const sx = (cx - ox) / scale, sy = (cy - oy) / scale;
+      scale = base * Math.min(8, Math.max(1, next));
+      zoom.value = scale / base;
+      ox = cx - sx * scale; oy = cy - sy * scale;
+      render();
+    };
+    const fit = () => {
+      const [w, h] = size();
+      if (!nw || !w) return;
+      const factor = scale / base;
+      base = Math.max(w / nw, h / nh);
+      scale = base * factor;
+      render();
+    };
+    input.addEventListener('change', () => {
+      const file = input.files[0];
+      if (url) URL.revokeObjectURL(url);
+      if (!file) { box.hidden = true; return; }
+      url = URL.createObjectURL(file);
+      img.onload = () => {
+        nw = img.naturalWidth; nh = img.naturalHeight;
+        box.hidden = false;
+        const [w, h] = size();
+        base = scale = Math.max(w / nw, h / nh);
+        ox = (w - nw * scale) / 2; oy = (h - nh * scale) / 2;
+        zoom.value = 1;
+        render();
+      };
+      img.onerror = () => { box.hidden = true; };
+      img.src = url;
+    });
+    zoom.addEventListener('input', () => zoomTo(Number(zoom.value)));
+    stage.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const r = stage.getBoundingClientRect();
+      zoomTo(scale / base * Math.exp(-e.deltaY / 500), e.clientX - r.left, e.clientY - r.top);
+    }, { passive: false });
+    let drag = null;
+    stage.addEventListener('pointerdown', (e) => { drag = [e.clientX, e.clientY]; stage.setPointerCapture(e.pointerId); });
+    stage.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      ox += e.clientX - drag[0]; oy += e.clientY - drag[1];
+      drag = [e.clientX, e.clientY];
+      render();
+    });
+    stage.addEventListener('pointerup', () => { drag = null; });
+    stage.addEventListener('pointercancel', () => { drag = null; });
+    stage.addEventListener('keydown', (e) => {
+      const step = e.shiftKey ? 40 : 10;
+      const moves = { ArrowLeft: [step, 0], ArrowRight: [-step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] };
+      if (moves[e.key]) { e.preventDefault(); ox += moves[e.key][0]; oy += moves[e.key][1]; render(); }
+    });
+    new ResizeObserver(fit).observe(stage);
+  }
+})();
+"#;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -43,17 +139,18 @@ fn field(name: &str, title: &str, kind: &str, value: &str) -> Markup {
     html! { label { span { (title) } input type=(kind) name=(name) value=(value) required; } }
 }
 
+fn upload_limit() -> DefaultBodyLimit {
+    DefaultBodyLimit::max(images::MAX_UPLOAD + 16384)
+}
+
+/// A text field with suggestions: players can type a country's two-letter code or its name.
 fn countries(selected: &str) -> Markup {
     html! {
-        label { span { "Country" } select name="country" {
-            option value="XX" selected[selected == "XX"] { "Not specified" }
-            @for a in b'A'..=b'Z' { @for b in b'A'..=b'Z' {
-                @let code = format!("{}{}", a as char, b as char);
-                @if country::is_known(&code) && code != "XX" {
-                    option value=(code) selected[selected == code] { (fmt::flag(&code)) " " (code) }
-                }
-            } }
-        } }
+        label { span { "Country · type a name or two-letter code" }
+            input type="text" name="country" list="country-list" autocomplete="country" maxlength="60"
+                placeholder="e.g. JP or Japan" value=(if selected == "XX" { "" } else { selected });
+        }
+        datalist #country-list { @for (code, name) in country::NAMES { option value=(code) { (name) } } }
     }
 }
 
@@ -164,9 +261,10 @@ async fn register(State(app): State<AppState>, headers: HeaderMap, Form(mut f): 
     }
     FormToken::check(&headers, &f.form_token)?;
     f.username = f.username.trim().into();
-    f.email = f.email.trim().to_lowercase();
-    f.country = valid_country(&f.country)?.into();
-    let error = if let Err(e) = users::validate_username(&f.username) {
+    f.country = valid_country(&f.country).map(Into::into).unwrap_or_default();
+    let error = if f.country.is_empty() {
+        Some("Unknown country. Type a two-letter code such as JP, or the country's name.")
+    } else if let Err(e) = users::validate_username(&f.username) {
         Some(e)
     } else if let Err(e) = users::validate_password(&f.password) {
         Some(e)
@@ -226,17 +324,21 @@ async fn settings(State(app): State<AppState>, Auth(s): Auth, Query(q): Query<No
     .bind(now())
     .fetch_all(&app.db)
     .await?;
+    let banner = images::banner_url(&app.config, s.user.id);
     let body = html! {
-        div.account-intro { (fmt::avatar(s.user.id, 72)) div { h1 { "Account settings" } p.muted { "Make Shrine yours, " (s.user.username) "." } } }
+        div.account-intro { img.avatar src={ "/a/" (s.user.id) "?" (app.avatar_version(s.user.id)) } width="72" height="72" alt=""; div { h1 { "Account settings" } p.muted { "Make Shrine yours, " (s.user.username) "." } } }
         @if let Some(saved) = q.saved { div.notice.ok role="status" { (saved) " saved." } }
         @if let Some(error) = q.error { div.notice.error role="alert" { (error) } }
         div.account-grid {
-            section.card { h2 { "Avatar" } p.muted { "PNG or JPEG, up to 2 MiB." }
-                form.stacked method="post" action="/account/avatar" enctype="multipart/form-data" {
-                    (fmt::csrf_field(&s)) label { span { "Choose an image" } input type="file" name="avatar" accept="image/png,image/jpeg" required; }
-                    button { "Upload avatar" }
-                }
+            section.card { h2 { "Avatar" } p.muted { "PNG, JPEG or WebP, up to 5 MiB. Drag and zoom to frame it." }
+                img.avatar.upload-current src={ "/a/" (s.user.id) "?" (app.avatar_version(s.user.id)) } width="96" height="96" alt="Current avatar";
+                (upload_form(&s, "avatar", "square"))
                 form method="post" action="/account/avatar-remove" { (fmt::csrf_field(&s)) button.secondary { "Remove avatar" } }
+            }
+            section.card.wide { h2 { "Profile banner" } p.muted { "Shown on your profile here and in lazer. A wide picture works best (2400×640)." }
+                @if let Some(url) = &banner { img.upload-current.banner src=(url) alt="Current banner"; }
+                (upload_form(&s, "banner", "banner"))
+                @if banner.is_some() { form method="post" action="/account/banner-remove" { (fmt::csrf_field(&s)) button.secondary { "Remove banner" } } }
             }
             section.card { h2 { "Username" } p.muted { "Log out of osu! before changing your name." }
                 form.stacked method="post" action="/account/username" { (fmt::csrf_field(&s)) (field("value", "Username", "text", &s.user.username)) button { "Save username" } }
@@ -265,8 +367,10 @@ async fn settings(State(app): State<AppState>, Auth(s): Auth, Query(q): Query<No
     Ok(layout(&app, &Viewer(Some(s)), "Account settings", body))
 }
 
-fn valid_country(code: &str) -> Result<&str, SiteError> {
-    if code.is_empty() {
+/// The upper-case code for what the player typed (a code or a country name); empty means
+/// "not specified".
+fn valid_country(input: &str) -> Result<&'static str, SiteError> {
+    if input.trim().is_empty() || input.trim().eq_ignore_ascii_case("XX") {
         return Ok("XX");
     }
     if code == "XX" || country::is_known(code) { Ok(code) } else { Err(SiteError::BadRequest("Choose a known country.".into())) }
@@ -364,7 +468,7 @@ async fn update_inner(app: &AppState, s: &SessionUser, section: &str, f: Update)
             if f.value.chars().count() > 2000 {
                 return Err(SiteError::BadRequest("About me must be at most 2,000 characters.".into()));
             }
-            let country = valid_country(&f.country)?.to_uppercase();
+            let country = valid_country(&f.country)?;
             sqlx::query("UPDATE users SET country=?, userpage=? WHERE id=?")
                 .bind(country)
                 .bind(f.value)
@@ -379,6 +483,7 @@ async fn update_inner(app: &AppState, s: &SessionUser, section: &str, f: Update)
             }
             app.refresh_avatar_version(s.user.id);
         }
+        "banner-remove" => remove_file(&app.config.data_path(format!("banners/{}.jpg", s.user.id))).await?,
         _ => return Err(SiteError::NotFound),
     }
     Ok(())
@@ -392,40 +497,78 @@ async fn remove_file(path: &std::path::Path) -> Result<(), SiteError> {
     }
 }
 
-async fn avatar(State(app): State<AppState>, Auth(s): Auth, mut form: Multipart) -> Result<Redirect, SiteError> {
-    let mut csrf = String::new();
-    let mut image = None;
-    while let Some(field) = form.next_field().await.map_err(|_| SiteError::BadRequest("Invalid upload or image exceeds 2 MiB.".into()))? {
-        match field.name() {
-            Some("csrf") => csrf = field.text().await.map_err(|_| SiteError::BadRequest("Invalid form.".into()))?,
-            Some("avatar") => {
-                let bytes = field.bytes().await.map_err(|_| SiteError::BadRequest("Image exceeds 2 MiB.".into()))?;
-                if bytes.len() > 2 * 1024 * 1024 {
-                    return Err(SiteError::BadRequest("Image exceeds 2 MiB.".into()));
-                }
-                let ext = image_extension(&bytes).ok_or_else(|| SiteError::BadRequest("Only PNG and JPEG images are accepted.".into()))?;
-                image = Some((bytes, ext));
+fn upload_form(s: &SessionUser, kind: &str, frame: &str) -> Markup {
+    html! {
+        form.stacked method="post" action={ "/account/" (kind) } enctype="multipart/form-data" data-crop=(frame) {
+            (fmt::csrf_field(s))
+            @for k in ["x", "y", "w", "h"] { input type="hidden" name={ "crop_" (k) }; }
+            label { span { "Choose an image" } input type="file" name="image" accept="image/png,image/jpeg,image/webp" required; }
+            div.crop hidden {
+                div.crop-stage.(frame) tabindex="0" aria-label="Drag or use the arrow keys to move the picture" { img alt=""; }
+                label.crop-zoom { span { "Zoom" } input type="range" min="1" max="8" step="0.01" value="1"; }
             }
-            _ => {}
+            button { "Upload " (kind) }
+        }
+    }
+}
+
+async fn upload(State(app): State<AppState>, Auth(s): Auth, form: Multipart, kind: images::Kind) -> Result<Redirect, SiteError> {
+    let name = if kind == images::Kind::Avatar { "Avatar" } else { "Banner" };
+    match store_upload(&app, &s, form, kind).await {
+        Ok(()) => Ok(Redirect::to(&format!("/account?saved={name}"))),
+        Err(SiteError::BadRequest(e)) => {
+            Ok(Redirect::to(&format!("/account?error={}", url::form_urlencoded::byte_serialize(e.as_bytes()).collect::<String>())))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn store_upload(app: &AppState, s: &SessionUser, mut form: Multipart, kind: images::Kind) -> Result<(), SiteError> {
+    const TOO_BIG: &str = "Invalid upload or image exceeds 5 MiB.";
+    let mut csrf = String::new();
+    let mut bytes = None;
+    let mut crop = [None; 4];
+    while let Some(field) = form.next_field().await.map_err(|_| SiteError::BadRequest(TOO_BIG.into()))? {
+        let slot = match field.name().unwrap_or_default() {
+            "image" => {
+                bytes = Some(field.bytes().await.map_err(|_| SiteError::BadRequest(TOO_BIG.into()))?);
+                continue;
+            }
+            "csrf" => None,
+            "crop_x" => Some(0),
+            "crop_y" => Some(1),
+            "crop_w" => Some(2),
+            "crop_h" => Some(3),
+            _ => continue,
+        };
+        let text = field.text().await.map_err(|_| SiteError::BadRequest("Invalid form.".into()))?;
+        match slot {
+            Some(i) => crop[i] = text.parse::<u32>().ok(),
+            None => csrf = text,
         }
     }
     s.check_csrf(&csrf)?;
-    let (bytes, ext) = image.ok_or_else(|| SiteError::BadRequest("Choose a PNG or JPEG image.".into()))?;
-    let path = app.config.data_path(format!("avatars/{}.{ext}", s.user.id));
-    tokio::fs::write(&path, bytes).await.map_err(|e| SiteError::Internal(e.into()))?;
-    remove_file(&app.config.data_path(format!("avatars/{}.{}", s.user.id, if ext == "png" { "jpg" } else { "png" }))).await?;
-    app.refresh_avatar_version(s.user.id);
-    Ok(Redirect::to("/account?saved=Avatar"))
-}
-
-fn image_extension(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("png")
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("jpg")
-    } else {
-        None
+    let bytes = bytes.filter(|b| !b.is_empty()).ok_or_else(|| SiteError::BadRequest("Choose an image.".into()))?;
+    let crop = match crop {
+        [Some(x), Some(y), Some(w), Some(h)] if w > 0 && h > 0 => Some(images::Crop { x, y, w, h }),
+        _ => None,
+    };
+    let encoded = images::process(bytes, crop, kind).await.map_err(|e| SiteError::BadRequest(e.into()))?;
+    let id = s.user.id;
+    let (dir, stale) = match kind {
+        images::Kind::Avatar => ("avatars", Some(if encoded.ext == "png" { "jpg" } else { "png" })),
+        images::Kind::Banner => ("banners", None),
+    };
+    let path = app.config.data_path(format!("{dir}/{id}.{}", encoded.ext));
+    // Write then rename, so clients never download a half-written picture.
+    let partial = path.with_extension("part");
+    tokio::fs::write(&partial, &encoded.bytes).await.map_err(|e| SiteError::Internal(e.into()))?;
+    tokio::fs::rename(&partial, &path).await.map_err(|e| SiteError::Internal(e.into()))?;
+    if let Some(stale) = stale {
+        remove_file(&app.config.data_path(format!("{dir}/{id}.{stale}"))).await?;
+        app.refresh_avatar_version(id);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -438,9 +581,11 @@ mod tests {
         assert_eq!(super::safe_next("/users/2?tab=best"), "/users/2?tab=best");
     }
     #[test]
-    fn avatar_magic_not_filename() {
-        assert_eq!(super::image_extension(b"\x89PNG\r\n\x1a\n"), Some("png"));
-        assert_eq!(super::image_extension(&[255, 216, 255, 224]), Some("jpg"));
-        assert_eq!(super::image_extension(b"GIF89a"), None);
+    fn countries_by_code_or_name() {
+        assert_eq!(super::valid_country("jp").ok(), Some("JP"));
+        assert_eq!(super::valid_country(" Japan ").ok(), Some("JP"));
+        assert_eq!(super::valid_country("").ok(), Some("XX"));
+        assert!(super::valid_country("Atlantis").is_err());
+        assert!(super::valid_country("ZZ").is_err());
     }
 }
