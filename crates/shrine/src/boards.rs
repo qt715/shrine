@@ -45,6 +45,7 @@ impl Key {
 pub struct Boards {
     boards: DashMap<Key, Arc<Board>>,
     ranks: [RwLock<Option<Arc<PpRanks>>>; 4],
+    rank_updates: tokio::sync::Mutex<()>,
     /// Bumped by every invalidation, so a board loaded while one happened isn't cached.
     generation: AtomicU64,
 }
@@ -94,12 +95,33 @@ impl Boards {
         }
     }
 
-    /// After a player's pp in `mode` changed. The ranking is reloaded whole on its next use:
-    /// patching it in place would need the player's old pp and eligibility, which the
-    /// recalculation doesn't have, and a reload is one indexed scan.
-    pub fn invalidate_ranks(&self, mode: u8) {
+    /// After `user`'s pp in `mode` may have changed: moves their entry in a loaded ranking
+    /// instead of dropping it, since a reload decodes every ranked player and this only copies
+    /// the arrays. Sets the entry from the database rather than applying a difference, so a
+    /// ranking loaded meanwhile is left as it is.
+    pub async fn update_rank(&self, db: &sqlx::SqlitePool, mode: u8, user: i64) -> Result<()> {
+        let slot = &self.ranks[usize::from(mode & 3)];
+        if slot.read().is_none() {
+            return Ok(());
+        }
+        // One at a time: the last of two updates for the same player then reads the later pp.
+        let _turn = self.rank_updates.lock().await;
+        let row: Option<(f64, String, bool)> = sqlx::query_as(
+            "SELECT s.pp, u.country, (u.privileges & 1) = 1 AND NOT u.is_bot FROM user_stats s JOIN users u ON u.id = s.user_id
+             WHERE s.user_id = ? AND s.mode = ?",
+        )
+        .bind(user)
+        .bind(i64::from(mode))
+        .fetch_optional(db)
+        .await?;
+        let entry = row.and_then(|(pp, country, ranked)| (ranked && pp > 0.0).then(|| (pp, country_key(&country))));
+        let mut slot = slot.write();
+        // A load that read the database before this update must not replace the patched copy.
         self.generation.fetch_add(1, Ordering::AcqRel);
-        *self.ranks[usize::from(mode & 3)].write() = None;
+        if let Some(ranks) = slot.as_ref() {
+            *slot = Some(Arc::new(ranks.with_player(user, entry)));
+        }
+        Ok(())
     }
 
     /// After a change that can touch any board or ranking: a player restricted, renamed,
@@ -120,20 +142,42 @@ pub struct PpRanks {
     loaded: Instant,
     pp: Box<[f64]>,
     country: Box<[u16]>,
+    user: Box<[u32]>,
 }
 
 impl PpRanks {
     async fn load<'e>(db: impl sqlx::SqliteExecutor<'e>, mode: u8) -> Result<Self> {
-        let rows: Vec<(f64, String)> = sqlx::query_as(
-            "SELECT s.pp, u.country FROM user_stats s JOIN users u ON u.id = s.user_id
+        let rows: Vec<(f64, String, i64)> = sqlx::query_as(
+            "SELECT s.pp, u.country, u.id FROM user_stats s JOIN users u ON u.id = s.user_id
              WHERE s.mode = ? AND s.pp > 0 AND (u.privileges & 1) = 1 AND NOT u.is_bot
              ORDER BY s.pp DESC",
         )
         .bind(i64::from(mode))
         .fetch_all(db)
         .await?;
-        let (pp, country): (Vec<f64>, Vec<u16>) = rows.iter().map(|(pp, country)| (*pp, country_key(country))).unzip();
-        Ok(Self { loaded: Instant::now(), pp: pp.into(), country: country.into() })
+        Ok(Self {
+            loaded: Instant::now(),
+            pp: rows.iter().map(|row| row.0).collect(),
+            country: rows.iter().map(|row| country_key(&row.1)).collect(),
+            user: rows.iter().map(|row| user_key(row.2)).collect(),
+        })
+    }
+
+    /// A copy with `user`'s entry replaced by `entry` (pp, country key), or removed.
+    fn with_player(&self, user: i64, entry: Option<(f64, u16)>) -> Self {
+        let (mut pp, mut country, mut users) = (self.pp.to_vec(), self.country.to_vec(), self.user.to_vec());
+        if let Some(i) = position(&users, user_key(user)) {
+            pp.remove(i);
+            country.remove(i);
+            users.remove(i);
+        }
+        if let Some((value, key)) = entry {
+            let at = pp.partition_point(|&p| p > value);
+            pp.insert(at, value);
+            country.insert(at, key);
+            users.insert(at, user_key(user));
+        }
+        Self { loaded: self.loaded, pp: pp.into(), country: country.into(), user: users.into() }
     }
 
     /// Ranked players ahead of a player with `pp`.
@@ -213,6 +257,25 @@ fn mask8(lanes: &[u32; 8], hit: impl Fn(u32) -> bool) -> u32 {
     mask
 }
 
+/// A user id as stored in the boards' `u32` arrays. Ids beyond u32 can't occur (SQLite rowids
+/// handed out one by one); one that did would only never be found.
+fn user_key(id: i64) -> u32 {
+    u32::try_from(id).unwrap_or(u32::MAX)
+}
+
+/// Index of the first `target` in `users`, eight lanes per compare.
+fn position(users: &[u32], target: u32) -> Option<usize> {
+    let (chunks, rest) = users.as_chunks::<8>();
+    chunks
+        .iter()
+        .enumerate()
+        .find_map(|(c, lanes)| {
+            let mask = mask8(lanes, |u| u == target);
+            (mask != 0).then(|| c * 8 + mask.trailing_zeros() as usize)
+        })
+        .or_else(|| rest.iter().position(|&u| u == target).map(|j| chunks.len() * 8 + j))
+}
+
 impl Board {
     async fn load(conn: &mut sqlx::SqliteConnection, md5: &str, mode: u8, client: &str) -> Result<Self> {
         let rows: Vec<Loaded> = sqlx::query_as(
@@ -244,9 +307,7 @@ impl Board {
             let row = &loaded.row;
             score.push(row.score);
             key.push(if loaded.visible { country_key(&loaded.country) } else { 0 });
-            // Ids beyond u32 can't occur (SQLite rowids handed out one by one); one that did
-            // would only never match a personal-best lookup.
-            user.push(u32::try_from(row.user_id).unwrap_or(u32::MAX));
+            user.push(user_key(row.user_id));
             visible_before.push(seen);
             seen += u32::from(loaded.visible);
             id.push(row.id);
@@ -301,16 +362,7 @@ impl Board {
     /// The player's entry and its global rank: one more than the visible players with a
     /// strictly higher score (ties share a rank).
     pub fn personal_best(&self, user_id: i64) -> Option<(usize, i64)> {
-        let target = u32::try_from(user_id).ok()?;
-        let (chunks, rest) = self.user.as_chunks::<8>();
-        let i = chunks
-            .iter()
-            .enumerate()
-            .find_map(|(c, lanes)| {
-                let mask = mask8(lanes, |u| u == target);
-                (mask != 0).then(|| c * 8 + mask.trailing_zeros() as usize)
-            })
-            .or_else(|| rest.iter().position(|&u| u == target).map(|j| chunks.len() * 8 + j))?;
+        let i = position(&self.user, u32::try_from(user_id).ok()?)?;
         let above = self.score.partition_point(|&s| s > self.score[i]);
         Some((i, i64::from(self.visible_before[above]) + 1))
     }
@@ -477,8 +529,21 @@ mod rank_tests {
             }
         };
         check().await;
+        // Moves up, drops out (no pp left) and comes in (first pp), each patched in place.
         sqlx::query("UPDATE user_stats SET pp = 10000 WHERE user_id IN (7, 8, 9)").execute(&app.db).await.unwrap();
-        app.boards.invalidate_ranks(0);
+        sqlx::query("UPDATE user_stats SET pp = 0 WHERE user_id = 10").execute(&app.db).await.unwrap();
+        sqlx::query(
+            "UPDATE user_stats SET pp = 777 WHERE user_id IN (SELECT user_id FROM user_stats WHERE pp = 0 AND user_id <> 10 LIMIT 1)",
+        )
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let before = app.boards.ranks(&app.db, 0).await.unwrap();
+        for user in 2..400 {
+            app.boards.update_rank(&app.db, 0, user).await.unwrap();
+        }
+        // Still the patched copy, not a reload.
+        assert_eq!(app.boards.ranks(&app.db, 0).await.unwrap().loaded, before.loaded);
         check().await;
         sqlx::query("UPDATE users SET privileges = 0 WHERE id = 7").execute(&app.db).await.unwrap();
         app.boards.clear();

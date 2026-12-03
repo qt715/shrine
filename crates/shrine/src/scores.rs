@@ -847,7 +847,7 @@ pub async fn submit(app: &AppState, map: &Beatmap, new: NewScore, replay: Option
     tx.commit().await?;
     app.boards.invalidate(&map.md5, mode, new.client);
     if new.passed {
-        app.boards.invalidate_ranks(mode);
+        app.boards.update_rank(&app.db, mode, new.user_id).await?;
     }
     app.beatmaps.record_play_in_cache(map.id, new.passed);
     if let Some((score, first_place, position)) = events {
