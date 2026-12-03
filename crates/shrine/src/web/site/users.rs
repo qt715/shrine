@@ -108,17 +108,41 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
         }
     });
     let stat = &stats[mode as usize];
-    let country_rank: i64 = sqlx::query_scalar("SELECT COUNT(*) + 1 FROM user_stats s JOIN users u ON u.id=s.user_id WHERE s.mode=? AND s.pp>? AND u.country=? AND u.id != 1 AND (u.privileges & 1)=1")
-        .bind(mode).bind(stat.pp).bind(&player.country).fetch_one(&app.db).await?;
-    let pinned = profile_scores(
-        &app,
-        player.id,
-        mode,
-        "AND s.id IN (SELECT score_id FROM lazer_pins WHERE user_id=s.user_id) ORDER BY s.pp DESC, s.id DESC LIMIT 50",
+    let country_rank: i64 = if stat.pp > 0.0 {
+        sqlx::query_scalar("SELECT COUNT(*) + 1 FROM user_stats s JOIN users u ON u.id=s.user_id WHERE s.mode=? AND s.pp>? AND u.country=? AND u.id != 1 AND (u.privileges & 1)=1")
+            .bind(mode).bind(stat.pp).bind(&player.country).fetch_one(&app.db).await?
+    } else {
+        0
+    };
+    let pinned: Vec<ScoreRow> = sqlx::query_as(
+        "SELECT s.*, u.username, u.country FROM lazer_pins p JOIN scores s ON s.id=p.score_id JOIN users u ON u.id=s.user_id
+         WHERE p.user_id=? AND s.user_id=? AND s.mode=? ORDER BY s.pp DESC, s.id DESC LIMIT 50",
     )
+    .bind(player.id)
+    .bind(player.id)
+    .bind(mode)
+    .fetch_all(&app.db)
     .await?;
-    let best = profile_scores(&app, player.id, mode, "AND s.passed=1 AND s.unranked=0 AND s.pp>0 AND NOT EXISTS (SELECT 1 FROM scores x WHERE x.user_id=s.user_id AND x.mode=s.mode AND x.beatmap_md5=s.beatmap_md5 AND x.passed=1 AND x.unranked=0 AND (x.pp>s.pp OR (x.pp=s.pp AND x.id<s.id))) ORDER BY s.pp DESC, s.id LIMIT 50").await?;
-    let firsts = profile_scores(&app, player.id, mode, "AND s.passed=1 AND s.unranked=0 AND NOT EXISTS (SELECT 1 FROM scores x JOIN users v ON v.id=x.user_id WHERE x.beatmap_md5=s.beatmap_md5 AND x.mode=s.mode AND x.client=s.client AND x.passed=1 AND x.unranked=0 AND (v.privileges & 1)=1 AND (x.score>s.score OR (x.score=s.score AND x.id<s.id))) ORDER BY s.created_at DESC LIMIT 50").await?;
+    let best: Vec<ScoreRow> = sqlx::query_as(
+        "SELECT s.*, u.username, u.country FROM user_best_pp bp JOIN scores s ON s.id=bp.score_id JOIN users u ON u.id=s.user_id
+         WHERE bp.user_id=? AND bp.mode=? ORDER BY bp.pp DESC, bp.score_id ASC LIMIT 50",
+    )
+    .bind(player.id)
+    .bind(mode)
+    .fetch_all(&app.db)
+    .await?;
+    let firsts: Vec<ScoreRow> = if restricted {
+        profile_scores(&app, player.id, mode, "AND s.passed=1 AND s.unranked=0 AND NOT EXISTS (SELECT 1 FROM scores x JOIN users v ON v.id=x.user_id WHERE x.beatmap_md5=s.beatmap_md5 AND x.mode=s.mode AND x.client=s.client AND x.passed=1 AND x.unranked=0 AND (v.privileges & 1)=1 AND (x.score>s.score OR (x.score=s.score AND x.id<s.id))) ORDER BY s.created_at DESC LIMIT 50").await?
+    } else {
+        sqlx::query_as(
+            "SELECT s.*, u.username, u.country FROM map_firsts f JOIN scores s ON s.id=f.score_id JOIN users u ON u.id=s.user_id
+             WHERE f.user_id=? AND f.mode=? ORDER BY f.created_at DESC LIMIT 50",
+        )
+        .bind(player.id)
+        .bind(mode)
+        .fetch_all(&app.db)
+        .await?
+    };
     let recent =
         profile_scores(&app, player.id, mode, "AND s.created_at >= unixepoch()-86400 ORDER BY s.created_at DESC, s.id DESC LIMIT 50")
             .await?;

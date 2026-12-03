@@ -271,12 +271,6 @@ fn default_limit() -> i64 {
     10
 }
 
-/// SQL condition (on `s`) for a profile's "Recent Plays (24h)": the last 24 hours, fails included by default.
-pub(super) fn recent_condition(include_fails: bool) -> String {
-    let since = crate::online::now() - 86_400;
-    if include_fails { format!("AND s.created_at > {since}") } else { format!("AND s.passed=1 AND s.created_at > {since}") }
-}
-
 pub async fn user_scores(
     State(app): State<AppState>,
     _user: BearerUser,
@@ -285,37 +279,83 @@ pub async fn user_scores(
 ) -> Response {
     let mode = q.mode.as_deref().and_then(j::mode_from_name).unwrap_or(0);
     let limit = q.limit.clamp(1, 100);
-    let order = if kind == "recent" { "s.id DESC" } else { "s.pp DESC, s.score DESC, s.id DESC" };
+    let offset = q.offset.max(0);
     // "Recent Plays (24h)" includes fails, as on osu!. lazer never sends
     // `include_fails`, so only an explicit `include_fails=0` hides them.
-    let recent = recent_condition(q.include_fails != Some(0));
-    let passed = match kind.as_str() {
-        "recent" => recent.as_str(),
+    let rows: Result<Vec<scores::ScoreRow>, sqlx::Error> = match kind.as_str() {
+        "recent" => {
+            let since = crate::online::now() - 86_400;
+            let sql = if q.include_fails != Some(0) {
+                "SELECT s.*, u.username, u.country FROM scores s JOIN users u ON u.id = s.user_id
+                 WHERE s.user_id = ? AND s.mode = ? AND s.created_at > ? ORDER BY s.id DESC LIMIT ? OFFSET ?"
+            } else {
+                "SELECT s.*, u.username, u.country FROM scores s JOIN users u ON u.id = s.user_id
+                 WHERE s.user_id = ? AND s.mode = ? AND s.passed = 1 AND s.created_at > ? ORDER BY s.id DESC LIMIT ? OFFSET ?"
+            };
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(user_id)
+                .bind(i64::from(mode))
+                .bind(since)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&app.db)
+                .await
+        }
         "best" => {
-            "AND s.passed=1 AND s.pp>0 AND s.unranked=0
-            AND NOT EXISTS(SELECT 1 FROM scores x WHERE x.user_id=s.user_id AND x.mode=s.mode
-            AND x.beatmap_md5=s.beatmap_md5 AND x.passed=1 AND x.unranked=0 AND (x.pp>s.pp OR (x.pp=s.pp AND x.id>s.id)))"
+            sqlx::query_as(
+                "SELECT s.*, u.username, u.country
+                 FROM user_best_pp bp
+                 JOIN scores s ON s.id = bp.score_id
+                 JOIN users u ON u.id = s.user_id
+                 WHERE bp.user_id = ? AND bp.mode = ?
+                 ORDER BY bp.pp DESC, s.score DESC, s.id DESC
+                 LIMIT ? OFFSET ?",
+            )
+            .bind(user_id)
+            .bind(i64::from(mode))
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&app.db)
+            .await
         }
         "firsts" => {
-            "AND s.passed=1 AND s.unranked=0 AND s.client='lazer'
-            AND NOT EXISTS(SELECT 1 FROM scores x WHERE x.beatmap_md5=s.beatmap_md5 AND x.mode=s.mode
-            AND x.client=s.client AND x.passed=1 AND x.unranked=0 AND (x.score>s.score OR (x.score=s.score AND x.id<s.id)))"
+            sqlx::query_as(
+                "SELECT s.*, u.username, u.country
+                 FROM map_firsts f
+                 JOIN scores s ON s.id = f.score_id
+                 JOIN users u ON u.id = s.user_id
+                 WHERE f.user_id = ? AND f.mode = ? AND f.client = 'lazer'
+                 ORDER BY s.pp DESC, s.score DESC, s.id DESC
+                 LIMIT ? OFFSET ?",
+            )
+            .bind(user_id)
+            .bind(i64::from(mode))
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&app.db)
+            .await
         }
-        "pinned" => "AND EXISTS(SELECT 1 FROM lazer_pins p WHERE p.user_id=s.user_id AND p.score_id=s.id)",
+        "pinned" => {
+            sqlx::query_as(
+                "SELECT s.*, u.username, u.country
+                 FROM lazer_pins p
+                 JOIN scores s ON s.id = p.score_id
+                 JOIN users u ON u.id = s.user_id
+                 WHERE p.user_id = ? AND s.user_id = ? AND s.mode = ?
+                 ORDER BY s.pp DESC, s.score DESC, s.id DESC
+                 LIMIT ? OFFSET ?",
+            )
+            .bind(user_id)
+            .bind(user_id)
+            .bind(i64::from(mode))
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&app.db)
+            .await
+        }
         _ => return error(StatusCode::BAD_REQUEST, "Unknown score type."),
     };
-    let sql = format!(
-        "SELECT s.*, u.username, u.country FROM scores s JOIN users u ON u.id = s.user_id
-         WHERE s.user_id = ? AND s.mode = ? {passed} ORDER BY {order} LIMIT ? OFFSET ?"
-    );
-    let rows: Vec<scores::ScoreRow> = match sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
-        .bind(user_id)
-        .bind(i64::from(mode))
-        .bind(limit)
-        .bind(q.offset.max(0))
-        .fetch_all(&app.db)
-        .await
-    {
+    let rows = match rows {
         Ok(r) => r,
         Err(e) => return internal(e.into()),
     };

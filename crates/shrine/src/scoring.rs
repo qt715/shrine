@@ -385,10 +385,12 @@ pub async fn recalculate_stats(db: &SqlitePool, config: &BeatmapConfig, user_id:
     // turning `rank_all` or `pp_for_loved` off, or a map losing its status, takes
     // the pp stored for it away again.
     let top: Vec<(f64, f64)> = sqlx::query_as(
-        "SELECT MAX(s.pp) AS pp, s.accuracy FROM scores s JOIN beatmaps b ON b.md5 = s.beatmap_md5
-         WHERE s.user_id = ? AND s.mode = ? AND s.passed = 1 AND s.pp > 0 AND s.unranked = 0
+        "SELECT bp.pp, bp.accuracy
+         FROM user_best_pp bp
+         JOIN beatmaps b ON b.md5 = bp.beatmap_md5
+         WHERE bp.user_id = ? AND bp.mode = ?
            AND (b.status IN (1, 2) OR (b.status = 4 AND ?))
-         GROUP BY s.beatmap_md5 ORDER BY pp DESC LIMIT 1000",
+         ORDER BY bp.pp DESC LIMIT 1000",
     )
     .bind(user_id)
     .bind(mode)
@@ -446,17 +448,19 @@ pub async fn recalculate_stats(db: &SqlitePool, config: &BeatmapConfig, user_id:
 
 pub async fn load_stats(db: &SqlitePool, user_id: i64) -> Result<[ModeStats; 4]> {
     let mut out: [ModeStats; 4] = Default::default();
-    let rows: Vec<StatsRow> = sqlx::query_as("SELECT * FROM user_stats WHERE user_id = ?").bind(user_id).fetch_all(db).await?;
+    let rows: Vec<StatsRow> = sqlx::query_as(
+        "SELECT s.*,
+                CASE WHEN s.pp > 0 THEN (
+                    SELECT COUNT(*) + 1 FROM user_stats o JOIN users u ON u.id = o.user_id
+                    WHERE o.mode = s.mode AND o.pp > s.pp AND (u.privileges & 1) = 1
+                ) ELSE 0 END AS rank
+         FROM user_stats s WHERE s.user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
     for row in rows {
         let Some(slot) = out.get_mut(row.mode as usize) else { continue };
-        let rank: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) + 1 FROM user_stats s JOIN users u ON u.id = s.user_id
-             WHERE s.mode = ? AND s.pp > ? AND (u.privileges & 1) = 1",
-        )
-        .bind(row.mode)
-        .bind(row.pp)
-        .fetch_one(db)
-        .await?;
         *slot = ModeStats {
             ranked_score: row.ranked_score,
             total_score: row.total_score,
@@ -466,7 +470,7 @@ pub async fn load_stats(db: &SqlitePool, user_id: i64) -> Result<[ModeStats; 4]>
             max_combo: row.max_combo,
             accuracy: row.accuracy,
             pp: row.pp,
-            rank: if row.pp > 0.0 { rank.0 } else { 0 },
+            rank: row.rank,
             count_xh: row.count_xh,
             count_x: row.count_x,
             count_sh: row.count_sh,
@@ -488,6 +492,7 @@ struct StatsRow {
     max_combo: i64,
     accuracy: f64,
     pp: f64,
+    rank: i64,
     count_xh: i64,
     count_x: i64,
     count_sh: i64,

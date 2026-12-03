@@ -552,5 +552,33 @@ mod tests {
         sqlx::query("UPDATE scores SET unranked = 0 WHERE id = 4").execute(&db).await.unwrap();
         let (pb, rank) = personal_best(&db, "m", 0, STABLE, 2, None).await.unwrap().unwrap();
         assert_eq!((pb.id, rank), (4, 1));
+
+        // Verify map_firsts tracks #1 and handles user restrict/unrestrict.
+        let first = async || {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT user_id, score_id FROM map_firsts WHERE beatmap_md5 = 'm' AND mode = 0 AND client = 'stable'",
+            )
+            .fetch_optional(&db)
+            .await
+            .unwrap()
+        };
+        assert_eq!(first().await, Some((2, 4)));
+        sqlx::query("UPDATE users SET privileges = 0 WHERE id = 2").execute(&db).await.unwrap();
+        assert_eq!(first().await, Some((3, 5)));
+        sqlx::query("UPDATE users SET privileges = 1 WHERE id = 2").execute(&db).await.unwrap();
+        assert_eq!(first().await, Some((2, 4)));
+
+        // Verify user_best_pp tracks best pp per (user, mode, map) across unrank/delete.
+        let best_pp = async || {
+            sqlx::query_as::<_, (i64, f64)>("SELECT score_id, pp FROM user_best_pp WHERE user_id = 2 AND mode = 0 AND beatmap_md5 = 'm'")
+                .fetch_optional(&db)
+                .await
+                .unwrap()
+        };
+        assert_eq!(best_pp().await, Some((1, 50.0)));
+        sqlx::query("UPDATE scores SET unranked = 0 WHERE id = 2").execute(&db).await.unwrap();
+        assert_eq!(best_pp().await, Some((2, 80.0)));
+        sqlx::query("DELETE FROM scores WHERE id = 2").execute(&db).await.unwrap();
+        assert_eq!(best_pp().await, Some((1, 50.0)));
     }
 }

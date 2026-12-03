@@ -24,13 +24,6 @@ fn internal(e: anyhow::Error) -> Response {
 async fn user_json(app: &AppState, user: &users::User, mode: Option<u8>) -> anyhow::Result<Value> {
     let stats = scoring::load_stats(&app.db, user.id).await?;
     let mut value = j::user(app, user, &stats, mode.unwrap_or(0));
-    value["pm_friends_only"] = json!(
-        sqlx::query_scalar::<_, bool>("SELECT pm_friends_only FROM lazer_options WHERE user_id=?")
-            .bind(user.id)
-            .fetch_optional(&app.db)
-            .await?
-            .unwrap_or(false)
-    );
     super::content::profile_counts(app, user.id, mode.unwrap_or(0), &mut value).await?;
     Ok(value)
 }

@@ -401,28 +401,32 @@ async fn screenshot(State(app): State<AppState>, user: BearerUser, form: FormFie
 }
 
 pub(super) async fn profile_counts(app: &AppState, user: i64, mode: u8, value: &mut Value) -> anyhow::Result<()> {
-    for (field, sql) in [
-        ("favourite_beatmapset_count", "SELECT COUNT(*) FROM lazer_favourites WHERE user_id=?"),
-        ("comments_count", "SELECT COUNT(*) FROM lazer_comments WHERE user_id=? AND deleted_at IS NULL"),
-        ("beatmap_playcounts_count", "SELECT COUNT(DISTINCT beatmap_md5) FROM scores WHERE user_id=?"),
-    ] {
-        value[field] = json!(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql)).bind(user).fetch_one(&app.db).await?);
-    }
-    let recent = format!("1=1 {}", super::scores::recent_condition(true));
-    for (field, condition) in [
-        ("scores_best_count", "s.passed=1 AND s.pp>0 AND s.unranked=0"),
-        ("scores_recent_count", recent.as_str()),
-        ("scores_pinned_count", "EXISTS(SELECT 1 FROM lazer_pins p WHERE p.user_id=s.user_id AND p.score_id=s.id)"),
-        (
-            "scores_first_count",
-            "s.passed=1 AND s.unranked=0 AND s.client='lazer' AND NOT EXISTS(SELECT 1 FROM scores x WHERE x.beatmap_md5=s.beatmap_md5 AND x.mode=s.mode AND x.client=s.client AND x.passed=1 AND x.unranked=0 AND (x.score>s.score OR (x.score=s.score AND x.id<s.id)))",
-        ),
-    ] {
-        let count = if field == "scores_best_count" { "COUNT(DISTINCT s.beatmap_md5)" } else { "COUNT(*)" };
-        let sql = format!("SELECT {count} FROM scores s WHERE s.user_id=? AND s.mode=? AND {condition}");
-        value[field] =
-            json!(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str())).bind(user).bind(mode).fetch_one(&app.db).await?);
-    }
+    let since = crate::online::now() - 86_400;
+    let (pm_friends_only, favs, comments, playcounts, best, recent, pinned, firsts): (bool, i64, i64, i64, i64, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT
+                COALESCE((SELECT pm_friends_only FROM lazer_options WHERE user_id = ?1), 0),
+                (SELECT COUNT(*) FROM lazer_favourites WHERE user_id = ?1),
+                (SELECT COUNT(*) FROM lazer_comments WHERE user_id = ?1 AND deleted_at IS NULL),
+                (SELECT COUNT(DISTINCT beatmap_md5) FROM scores WHERE user_id = ?1),
+                (SELECT COUNT(*) FROM user_best_pp WHERE user_id = ?1 AND mode = ?2),
+                (SELECT COUNT(*) FROM scores WHERE user_id = ?1 AND mode = ?2 AND created_at > ?3),
+                (SELECT COUNT(*) FROM lazer_pins p JOIN scores s ON s.id = p.score_id WHERE p.user_id = ?1 AND s.mode = ?2),
+                (SELECT COUNT(*) FROM map_firsts WHERE user_id = ?1 AND mode = ?2 AND client = 'lazer')",
+        )
+        .bind(user)
+        .bind(i64::from(mode))
+        .bind(since)
+        .fetch_one(&app.db)
+        .await?;
+    value["pm_friends_only"] = json!(pm_friends_only);
+    value["favourite_beatmapset_count"] = json!(favs);
+    value["comments_count"] = json!(comments);
+    value["beatmap_playcounts_count"] = json!(playcounts);
+    value["scores_best_count"] = json!(best);
+    value["scores_recent_count"] = json!(recent);
+    value["scores_pinned_count"] = json!(pinned);
+    value["scores_first_count"] = json!(firsts);
     Ok(())
 }
 
