@@ -8,8 +8,8 @@ mod stable;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, Request, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{Path, RawQuery, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use tower::ServiceExt;
@@ -100,30 +100,71 @@ async fn stable_bancho_fallback(state: State<AppState>, headers: axum::http::Hea
     StatusCode::METHOD_NOT_ALLOWED.into_response()
 }
 
-async fn avatar(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+/// `/a/{id}` (stable, via `a.<domain>`) serves the JPEG or PNG copy; `/a/{id}.webp` (lazer and
+/// the website) the WebP one, falling back to the stable copy until a picture stored before WebP
+/// existed has been converted.
+async fn avatar(State(app): State<AppState>, Path(id): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
+    let webp = id.ends_with(".webp");
     let id: String = id.chars().take_while(char::is_ascii_digit).collect();
-    for name in [format!("{id}.png"), format!("{id}.jpg"), "default.png".into(), "default.jpg".into()] {
-        if name.starts_with('.') {
-            continue;
+    let dir = app.config.data_path("avatars");
+    let mut names = Vec::with_capacity(5);
+    if !id.is_empty() {
+        if webp {
+            names.push(format!("{id}.webp"));
         }
-        let path = app.config.data_path("avatars").join(&name);
-        if let Ok(data) = tokio::fs::read(&path).await {
-            let ct = if name.ends_with(".png") { "image/png" } else { "image/jpeg" };
-            return ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "max-age=60")], data).into_response();
+        names.extend([format!("{id}.png"), format!("{id}.jpg")]);
+    }
+    names.extend(["default.png".to_owned(), "default.jpg".to_owned()]);
+    // Only Shrine's own `.webp` links carry the avatar version, so only they can be cached for
+    // good; stable may add a query of its own to `a.<domain>/{id}`.
+    let immutable = webp && query.is_some();
+    for name in names {
+        if let Some(response) = serve_image(&dir.join(&name), immutable, &headers).await {
+            return response;
         }
     }
+    let cache = if immutable { IMMUTABLE } else { REVALIDATE };
     (
-        [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "max-age=60")],
+        [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, cache)],
         Body::from(include_bytes!("site/default-avatar.png").as_slice()),
     )
         .into_response()
 }
 
-async fn banner(State(app): State<AppState>, Path(id): Path<i64>) -> Response {
-    match tokio::fs::read(app.config.data_path(format!("banners/{id}.jpg"))).await {
-        Ok(data) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "max-age=60")], data).into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+async fn banner(State(app): State<AppState>, Path(id): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
+    let Some(id) = id.strip_suffix(".webp").and_then(|id| id.parse::<i64>().ok()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    serve_image(&app.config.data_path(format!("banners/{id}.webp")), query.is_some(), &headers)
+        .await
+        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+}
+
+/// Versioned URLs: the version changes whenever the picture does.
+const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+/// Unversioned URLs: reuse for a minute, then a cheap conditional request.
+const REVALIDATE: &str = "public, max-age=60";
+
+/// The file at `path` with caching headers, answering a matching `If-None-Match` with an
+/// empty 304; `None` when there is no such file.
+async fn serve_image(path: &std::path::Path, immutable: bool, headers: &HeaderMap) -> Option<Response> {
+    let metadata = tokio::fs::metadata(path).await.ok()?;
+    let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    let etag = format!("\"{modified:x}-{:x}\"", metadata.len());
+    let content_type = match path.extension().and_then(|e| e.to_str()) {
+        Some("webp") => "image/webp",
+        Some("png") => "image/png",
+        _ => "image/jpeg",
+    };
+    let cache = if immutable { IMMUTABLE } else { REVALIDATE };
+    if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == etag)) {
+        return Some((StatusCode::NOT_MODIFIED, [(header::ETAG, etag), (header::CACHE_CONTROL, cache.to_owned())]).into_response());
     }
+    let data = tokio::fs::read(path).await.ok()?;
+    Some(
+        ([(header::CONTENT_TYPE, content_type.to_owned()), (header::ETAG, etag), (header::CACHE_CONTROL, cache.to_owned())], data)
+            .into_response(),
+    )
 }
 
 /// `b.<domain>`: thumbnails and previews are public osu! assets, redirect there.

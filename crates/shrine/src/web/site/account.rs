@@ -331,14 +331,14 @@ async fn settings(State(app): State<AppState>, Auth(s): Auth, Query(q): Query<No
     .bind(now())
     .fetch_all(&app.db)
     .await?;
-    let banner = images::banner_url(&app.config, s.user.id);
+    let banner = images::banner_url(&app, s.user.id);
     let body = html! {
-        div.account-intro { img.avatar src={ "/a/" (s.user.id) "?" (app.avatar_version(s.user.id)) } width="72" height="72" alt=""; div { h1 { "Account settings" } p.muted { "Make Shrine yours, " (s.user.username) "." } } }
+        div.account-intro { img.avatar src={ "/a/" (s.user.id) ".webp?" (app.avatar_version(s.user.id)) } width="72" height="72" alt=""; div { h1 { "Account settings" } p.muted { "Make Shrine yours, " (s.user.username) "." } } }
         @if let Some(saved) = q.saved { div.notice.ok role="status" { (saved) " saved." } }
         @if let Some(error) = q.error { div.notice.error role="alert" { (error) } }
         div.account-grid {
             section.card { h2 { "Avatar" } p.muted { "PNG, JPEG or WebP, up to 5 MiB. Drag and zoom to frame it." }
-                img.avatar.upload-current src={ "/a/" (s.user.id) "?" (app.avatar_version(s.user.id)) } width="96" height="96" alt="Current avatar";
+                img.avatar.upload-current src={ "/a/" (s.user.id) ".webp?" (app.avatar_version(s.user.id)) } width="96" height="96" alt="Current avatar";
                 (upload_form(&s, "avatar", "square"))
                 form method="post" action="/account/avatar-remove" { (fmt::csrf_field(&s)) button.secondary { "Remove avatar" } }
             }
@@ -485,24 +485,11 @@ async fn update_inner(app: &AppState, s: &SessionUser, section: &str, f: Update)
                 .await?;
         }
         "sessions" => session::end_others(app, s.user.id, Some(s)).await?,
-        "avatar-remove" => {
-            for ext in ["png", "jpg"] {
-                remove_file(&app.config.data_path(format!("avatars/{}.{ext}", s.user.id))).await?;
-            }
-            app.refresh_avatar_version(s.user.id);
-        }
-        "banner-remove" => remove_file(&app.config.data_path(format!("banners/{}.jpg", s.user.id))).await?,
+        "avatar-remove" => images::delete(app, s.user.id, images::Kind::Avatar).await.map_err(|e| SiteError::Internal(e.into()))?,
+        "banner-remove" => images::delete(app, s.user.id, images::Kind::Banner).await.map_err(|e| SiteError::Internal(e.into()))?,
         _ => return Err(SiteError::NotFound),
     }
     Ok(())
-}
-
-async fn remove_file(path: &std::path::Path) -> Result<(), SiteError> {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(SiteError::Internal(e.into())),
-    }
 }
 
 fn upload_form(s: &SessionUser, kind: &str, frame: &str) -> Markup {
@@ -561,21 +548,8 @@ async fn store_upload(app: &AppState, s: &SessionUser, mut form: Multipart, kind
         [Some(x), Some(y), Some(w), Some(h)] if w > 0 && h > 0 => Some(images::Crop { x, y, w, h }),
         _ => None,
     };
-    let encoded = images::process(bytes, crop, kind).await.map_err(|e| SiteError::BadRequest(e.into()))?;
-    let id = s.user.id;
-    let (dir, stale) = match kind {
-        images::Kind::Avatar => ("avatars", Some(if encoded.ext == "png" { "jpg" } else { "png" })),
-        images::Kind::Banner => ("banners", None),
-    };
-    let path = app.config.data_path(format!("{dir}/{id}.{}", encoded.ext));
-    // Write then rename, so clients never download a half-written picture.
-    let partial = path.with_extension("part");
-    tokio::fs::write(&partial, &encoded.bytes).await.map_err(|e| SiteError::Internal(e.into()))?;
-    tokio::fs::rename(&partial, &path).await.map_err(|e| SiteError::Internal(e.into()))?;
-    if let Some(stale) = stale {
-        remove_file(&app.config.data_path(format!("{dir}/{id}.{stale}"))).await?;
-        app.refresh_avatar_version(id);
-    }
+    let image = images::process(bytes, crop, kind).await.map_err(|e| SiteError::BadRequest(e.into()))?;
+    images::store(app, s.user.id, kind, image).await.map_err(|e| SiteError::Internal(e.into()))?;
     Ok(())
 }
 

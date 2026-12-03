@@ -143,6 +143,7 @@ async fn main() -> Result<()> {
 
 async fn serve(config: Config) -> Result<()> {
     let app = state::App::new(config).await?;
+    tokio::spawn(images::migrate(app.clone()));
     let router = |tls: bool| {
         web::router(app.clone(), tls).layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
             let host = req.headers().get("host").and_then(|h| h.to_str().ok()).unwrap_or("").to_owned();

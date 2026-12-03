@@ -162,7 +162,7 @@ async fn render_profile(app: AppState, viewer: Viewer, key: String, requested_mo
     let rooms = super::rooms::user_rooms(&app, player.id, 10).await?;
     let stable = app.online.stable(player.id32()).is_some();
     let lazer = app.online.lazer(player.id32()).is_some();
-    let banner = crate::images::banner_url(&app.config, player.id);
+    let banner = crate::images::banner_url(&app, player.id);
     let scope = if mode.is_some() { "in this mode " } else { "" };
     let body = html! {
         @if restricted { div.notice.error { strong { "Restricted player" } " · This profile is only visible to administrators." } }

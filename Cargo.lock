@@ -2551,6 +2551,7 @@ dependencies = [
  "futures-util",
  "hex",
  "image",
+ "image-webp",
  "log",
  "lzma-rs",
  "maud",

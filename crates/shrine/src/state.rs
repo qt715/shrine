@@ -23,9 +23,12 @@ pub struct App {
     pub auth: AuthCache,
     pub beatmaps: Beatmaps,
     pub lazer: crate::lazer::LazerState,
-    /// Custom avatar mtime (unix seconds) per user id, loaded from `avatars/` at startup
-    /// and updated on upload/removal so `lazer::json::compact_user` avoids per-row `stat()`.
+    /// Custom avatar version (newest file mtime, unix milliseconds) per user id, loaded from
+    /// `avatars/` at startup and updated on upload/removal so `lazer::json::compact_user` avoids
+    /// per-row `stat()`. Part of avatar URLs, which are cached as immutable.
     pub avatar_versions: DashMap<i64, u64>,
+    /// The same for profile banners (`banners/`).
+    pub banner_versions: DashMap<i64, u64>,
     /// Short-lived cache of distinct countries with ranked players per `(mode, is_performance)`.
     pub ranking_countries: CountryCache,
 }
@@ -57,7 +60,8 @@ impl App {
         }
         online.create_channel("#lobby", "Multiplayer lobby discussion", false, false);
         let beatmaps = Beatmaps::new(db.clone(), http, &config);
-        let avatar_versions = load_avatar_versions(&config.data_path("avatars"));
+        let avatar_versions = load_versions(&config.data_path("avatars"), AVATAR_FILES);
+        let banner_versions = load_versions(&config.data_path("banners"), BANNER_FILES);
         Ok(Arc::new(App {
             config,
             db,
@@ -67,6 +71,7 @@ impl App {
             beatmaps,
             lazer: crate::lazer::LazerState::default(),
             avatar_versions,
+            banner_versions,
             ranking_countries: DashMap::new(),
         }))
     }
@@ -79,52 +84,55 @@ impl App {
     }
 
     pub fn refresh_avatar_version(&self, id: i64) {
-        let version = ["png", "jpg"]
-            .iter()
-            .find_map(|ext| std::fs::metadata(self.config.data_path(format!("avatars/{id}.{ext}"))).ok()?.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
-        if version == 0 {
-            self.avatar_versions.remove(&id);
-        } else {
-            self.avatar_versions.insert(id, version);
-        }
+        refresh_version(&self.avatar_versions, &self.config.data_path("avatars"), AVATAR_FILES, id);
+    }
+
+    pub fn refresh_banner_version(&self, id: i64) {
+        refresh_version(&self.banner_versions, &self.config.data_path("banners"), BANNER_FILES, id);
     }
 }
 
-fn load_avatar_versions(dir: &std::path::Path) -> DashMap<i64, u64> {
-    let versions = DashMap::new();
+const AVATAR_FILES: &[&str] = &["webp", "jpg", "png"];
+const BANNER_FILES: &[&str] = &["webp"];
+
+/// Milliseconds, not seconds: two uploads within one second must still get different URLs.
+fn modified_millis(metadata: &std::fs::Metadata) -> Option<u64> {
+    let since_epoch = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since_epoch.as_millis()).ok().filter(|&ms| ms > 0)
+}
+
+/// An avatar's version straight from disk, for callers without the app state (lazer chat JSON).
+pub fn avatar_file_version(config: &Config, id: i64) -> u64 {
+    file_version(&config.data_path("avatars"), AVATAR_FILES, id).unwrap_or(0)
+}
+
+fn file_version(dir: &std::path::Path, exts: &[&str], id: i64) -> Option<u64> {
+    exts.iter().filter_map(|ext| modified_millis(&std::fs::metadata(dir.join(format!("{id}.{ext}"))).ok()?)).max()
+}
+
+fn refresh_version(versions: &DashMap<i64, u64>, dir: &std::path::Path, exts: &[&str], id: i64) {
+    let newest = file_version(dir, exts, id);
+    if let Some(version) = newest {
+        versions.insert(id, version);
+    } else {
+        versions.remove(&id);
+    }
+}
+
+fn load_versions(dir: &std::path::Path, exts: &[&str]) -> DashMap<i64, u64> {
+    let versions: DashMap<i64, u64> = DashMap::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return versions;
     };
-    let mut jpgs = Vec::new();
     for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-        let (stem, is_png) = if let Some(s) = name.strip_suffix(".png") {
-            (s, true)
-        } else if let Some(s) = name.strip_suffix(".jpg") {
-            (s, false)
-        } else {
-            continue;
-        };
-        let Ok(id) = stem.parse::<i64>() else { continue };
-        let secs = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
-        if secs == 0 {
+        let path = entry.path();
+        if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| exts.contains(&e)) {
             continue;
         }
-        if is_png {
-            versions.insert(id, secs);
-        } else {
-            jpgs.push((id, secs));
-        }
-    }
-    for (id, secs) in jpgs {
-        versions.entry(id).or_insert(secs);
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<i64>().ok()) else { continue };
+        let Some(version) = entry.metadata().ok().as_ref().and_then(modified_millis) else { continue };
+        let mut slot = versions.entry(id).or_insert(version);
+        *slot = (*slot).max(version);
     }
     versions
 }

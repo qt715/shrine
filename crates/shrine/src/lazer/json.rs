@@ -66,18 +66,14 @@ pub fn statistics(s: &ModeStats) -> Value {
     })
 }
 
-/// `{web base}/a/{id}?{version}`. Stock lazer only loads images from `*.ppy.sh`;
+/// `{web base}/a/{id}.webp?{version}`. Stock lazer only loads images from `*.ppy.sh`;
 /// the Shrine launcher also trusts the server's own API/website host, which is
 /// why this uses the web host rather than `a.<domain>`. The version (avatar file
 /// mtime) changes the URL when a player uploads a new picture, because lazer
-/// caches textures by URL for the whole session.
+/// caches textures by URL for the whole session; it also lets the server mark the
+/// response immutable. lazer decodes WebP; stable, which can't, uses `a.<domain>/{id}`.
 pub fn avatar_url(config: &Config, id: i64) -> String {
-    let version = ["png", "jpg"]
-        .iter()
-        .find_map(|ext| std::fs::metadata(config.data_path(format!("avatars/{id}.{ext}"))).ok()?.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    format!("{}/a/{id}?{version}", crate::web::base_url(config))
+    format!("{}/a/{id}.webp?{}", crate::web::base_url(config), crate::state::avatar_file_version(config, id))
 }
 
 /// Compact user for leaderboards, chat and score listings.
@@ -87,7 +83,7 @@ pub fn compact_user(app: &AppState, id: i64, username: &str, country: &str) -> V
         "id": id,
         "username": username,
         "country_code": country,
-        "avatar_url": format!("{}/a/{id}?{version}", crate::web::base_url(&app.config)),
+        "avatar_url": format!("{}/a/{id}.webp?{version}", crate::web::base_url(&app.config)),
         "is_online": app.online.is_online(id as i32),
         "is_bot": id == i64::from(crate::users::BOT_ID),
         "is_supporter": true,
@@ -98,7 +94,7 @@ pub fn compact_user(app: &AppState, id: i64, username: &str, country: &str) -> V
 pub fn user(app: &AppState, user: &User, stats: &[ModeStats; 4], mode: u8) -> Value {
     let mut v = compact_user(app, user.id, &user.username, &user.country);
     let rulesets: serde_json::Map<String, Value> = MODES.iter().zip(stats).map(|(m, s)| ((*m).to_owned(), statistics(s))).collect();
-    let cover = crate::images::banner_url(&app.config, user.id);
+    let cover = crate::images::banner_url(app, user.id);
     let extra = json!({
         "cover_url": cover,
         "cover": {"custom_url": cover, "url": cover, "id": Value::Null},
@@ -277,7 +273,7 @@ struct AvatarUrl<'a> {
 
 impl Serialize for AvatarUrl<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&format_args!("{}/a/{}?{}", self.base, self.id, self.version))
+        serializer.collect_str(&format_args!("{}/a/{}.webp?{}", self.base, self.id, self.version))
     }
 }
 
